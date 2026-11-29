@@ -31,7 +31,7 @@ test('social example signs in with scrypt password hashes and keyring-signed tok
   const accountStore = new InMemoryAccountStore();
   const password = 'correct horse battery staple';
   const registered = await createSocialPlatform({ jwtSecret, accountStore, passwordOptions: { cost: 2 ** 10 } })
-    .register({ id: 'user-5', email: 'Ada@Example.com', password });
+    .register({ id: 'user-5', email: 'Ada@Example.com', password, roles: ['admin'] });
   assert.deepEqual(registered, { id: 'user-5', email: 'Ada@Example.com', roles: ['member'] });
   assert.equal((await accountStore.findById('user-5')).password, undefined);
 
