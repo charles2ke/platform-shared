@@ -31,10 +31,7 @@ export function createSocialPlatform({ jwtSecret, jwtKeyring, accountStore = new
     login,
     // Only the scrypt hash is stored, never the password.
     register: async ({ id, email, password }) => {
-      if (await accountStore.findByEmail(email)) {
-        throw createError('AUTH_ACCOUNT_EXISTS', 'An account with this email already exists', { status: 409 });
-      }
-      const account = await accountStore.upsert({ id, email, roles: ['member'], passwordHash: await hashPassword(password, passwordOptions) });
+      const account = await accountStore.insert({ id, email, roles: ['member'], passwordHash: await hashPassword(password, passwordOptions) });
       return { id: account.id, email: account.email, roles: account.roles };
     },
     // Unknown emails still cost a full scrypt run, so timing does not reveal
@@ -50,7 +47,8 @@ export function createSocialPlatform({ jwtSecret, jwtKeyring, accountStore = new
       }
       loginThrottle.recordSuccess(throttleKey);
       if (needsRehash(account.passwordHash, passwordOptions)) {
-        await accountStore.upsert({ ...account, passwordHash: await hashPassword(password, passwordOptions) });
+        const passwordHash = await hashPassword(password, passwordOptions);
+        await accountStore.updatePasswordHash(account.id, account.passwordHash, passwordHash);
       }
       return login(account);
     },

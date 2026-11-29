@@ -269,8 +269,8 @@ const keyring = createJwtKeyring({
   ]
 });
 
-// Sign-up stores only the scrypt hash.
-await accounts.upsert({ id, email, passwordHash: await hashPassword(password) });
+// Sign-up inserts only; duplicate IDs/emails fail rather than replacing accounts.
+await accounts.insert({ id, email, passwordHash: await hashPassword(password) });
 
 // Sign-in: unknown emails still run scrypt, so timing does not reveal accounts.
 const account = await accounts.findByEmail(email);
@@ -278,7 +278,9 @@ if (!(await verifyPassword(password, account?.passwordHash))) {
   throw new Error('Invalid credentials');
 }
 if (needsRehash(account.passwordHash)) {
-  await accounts.upsert({ ...account, passwordHash: await hashPassword(password) });
+  const passwordHash = await hashPassword(password);
+  // Compare-and-set changes only the hash; a concurrent password reset wins.
+  await accounts.updatePasswordHash(account.id, account.passwordHash, passwordHash);
 }
 const tokens = issueTokenPair({ subject: account.id, roles: account.roles, keyring });</code></pre>
 

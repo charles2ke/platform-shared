@@ -37,7 +37,7 @@ examples/          Integration stubs for social, travel, workout, and basa
 - Includes RBAC scaffolding with role and permission checks, a `createRoleRegistry()` role-to-permission map with inheritance, `resolvePrincipal()` for expanding token roles into permissions, and `authorize()` for enforcement outside route guards.
 - Role inheritance also applies to role checks: `registry.rolesFor()` expands inherited roles and `resolvePrincipal()` stores them on `principal.effectiveRoles` (token `roles` stay untouched), so a `coach` that inherits `athlete` satisfies `{ roles: ['athlete'] }`.
 - `createAccessPolicy({ 'profile.update': { permissions: ['profile:write'] } })` maps action names to requirements so RBAC is enforced inside services, jobs, and queue consumers, not only on HTTP routes. `ProfileService` and `NotificationService` accept the resulting `policy` (or a plain requirement map) and a `roleRegistry`; callers then pass `{ principal }` per call. Actions without requirements stay open; a missing principal fails with `AUTH_PRINCIPAL_REQUIRED` unless `requirePrincipal: false`.
-- Exposes an `AccountStore` interface plus an `InMemoryAccountStore` default; `MongoAccountStore` (in `storage`) is a persistent adapter with case-insensitive `findByEmail()` backed by a unique index (duplicate emails fail with `AUTH_ACCOUNT_EMAIL_CONFLICT`, 409).
+- Exposes an `AccountStore` interface plus an `InMemoryAccountStore` default; `insert()` atomically enforces unique IDs and case-insensitive emails, and `updatePasswordHash()` is a compare-and-set that changes only the hash. `MongoAccountStore` (in `storage`) provides both operations, with uniqueness backed by indexes created by `ensureIndexes()`.
 - `hashPassword(password)`, `verifyPassword(password, hash)`, and `needsRehash(hash)` store passwords as salted scrypt hashes in PHC format (`$scrypt$ln=17,r=8,p=1$<salt>$<hash>`), using Node's built-in `crypto`. Defaults follow OWASP (N=2^17, r=8, p=1): each hash uses about 128 MiB of memory and runs on the libuv threadpool (about 0.3 s in local measurements). Override with `{ cost, blockSize, parallelization }`. Passwords are NFKC-normalized and limited to 1,024 characters, and comparison is constant-time. Pass `undefined` as the hash for unknown accounts: `verifyPassword()` still runs scrypt at the target settings before returning `false`, and a wrong password checked against a hash with cheaper settings gets extra scrypt work to match, so failed checks take about the same time whether or not the account exists. Raise the cost over time but do not lower it: hashes stored with costlier settings than the target are not padded. Hashes record their own settings, so older hashes keep verifying after the defaults change; call `needsRehash()` after a successful login to upgrade them. Malformed stored hashes fail with `AUTH_INVALID_PASSWORD_HASH` (500), and `passwordHash` fields are redacted from logs.
 - `createLoginThrottle({ maxAttempts, windowMs, lockoutMs, maxEntries })` slows password guessing: `recordFailure(key)` counts failures per caller-chosen key (account, IP, or both), `assertAllowed(key)` throws `AUTH_LOGIN_LOCKED` (429, `details.retryAfterSeconds`) while a key is locked out, and `recordSuccess(key)` clears it. Call `recordFailure()` before awaiting the password check, not after; otherwise concurrent guesses all pass `assertAllowed()` before any failure is counted. It is synchronous, in-process, and memory-bounded; scaled-out deployments that need a shared view should provide a shared implementation of the same methods.
 
@@ -301,8 +301,8 @@ await notifications.send({
 ```js
 import { createLoginThrottle, hashPassword, needsRehash, verifyPassword } from '@charles2ke/platform-shared/auth';
 
-// Sign-up: store only the hash.
-await accounts.upsert({ id, email, passwordHash: await hashPassword(password) });
+// Sign-up: insert only; duplicate IDs/emails fail rather than replacing accounts.
+await accounts.insert({ id, email, passwordHash: await hashPassword(password) });
 
 const throttle = createLoginThrottle({ maxAttempts: 5, windowMs: 15 * 60_000, lockoutMs: 15 * 60_000 });
 
@@ -318,7 +318,9 @@ async function login(email, password, ip) {
   }
   keys.forEach((key) => throttle.recordSuccess(key));
   if (needsRehash(account.passwordHash)) {
-    await accounts.upsert({ ...account, passwordHash: await hashPassword(password) });
+    const passwordHash = await hashPassword(password);
+    // Compare-and-set changes only the hash; a concurrent password reset wins.
+    await accounts.updatePasswordHash(account.id, account.passwordHash, passwordHash);
   }
   return account;
 }

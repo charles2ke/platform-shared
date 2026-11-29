@@ -95,6 +95,39 @@ test('looks up in-memory accounts by normalized email', async () => {
   assert.equal((await store.findByEmail('user@example.com')).id, 'account-1');
 });
 
+test('in-memory account insertion is insert-only and enforces unique ids and emails', async () => {
+  const store = new InMemoryAccountStore();
+  await store.insert({ id: 'account-1', email: 'User@Example.COM', passwordHash: 'original' });
+
+  await assert.rejects(store.insert({ id: 'account-1', email: 'other@example.com' }), { code: 'AUTH_ACCOUNT_EXISTS', status: 409 });
+  await assert.rejects(store.insert({ id: 'account-2', email: 'user@example.com' }), { code: 'AUTH_ACCOUNT_EXISTS', status: 409 });
+  assert.deepEqual(await store.findById('account-1'), {
+    id: 'account-1',
+    email: 'User@Example.COM',
+    passwordHash: 'original'
+  });
+});
+
+test('in-memory password hash updates compare-and-set only the hash field', async () => {
+  const store = new InMemoryAccountStore();
+  await store.insert({ id: 'account-1', email: 'user@example.com', roles: ['member'], passwordHash: 'old' });
+
+  assert.equal(await store.updatePasswordHash('account-1', 'changed', 'rehash'), false);
+  assert.deepEqual(await store.findById('account-1'), {
+    id: 'account-1',
+    email: 'user@example.com',
+    roles: ['member'],
+    passwordHash: 'old'
+  });
+  assert.equal(await store.updatePasswordHash('account-1', 'old', 'rehash'), true);
+  assert.deepEqual(await store.findById('account-1'), {
+    id: 'account-1',
+    email: 'user@example.com',
+    roles: ['member'],
+    passwordHash: 'rehash'
+  });
+});
+
 test('ignores non-string emails when indexing accounts', async () => {
   const store = new InMemoryAccountStore();
   await store.upsert({ id: 'account-1', email: {} });

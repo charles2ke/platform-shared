@@ -10,8 +10,18 @@ function notImplemented(method) {
  */
 export class AccountStore {
   /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
+  async insert(account) {
+    return notImplemented('insert');
+  }
+
+  /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async upsert(account) {
     return notImplemented('upsert');
+  }
+
+  /** @param {string} id @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHash(id, expectedHash, passwordHash) {
+    return notImplemented('updatePasswordHash');
   }
 
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
@@ -30,6 +40,21 @@ export class InMemoryAccountStore extends AccountStore {
   #accountIdsByEmail = new Map();
 
   /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
+  async insert(account) {
+    const email = normalizeEmail(account.email);
+    if (this.#accounts.has(account.id) || (email && this.#accountIdsByEmail.has(email))) {
+      throw createError('AUTH_ACCOUNT_EXISTS', 'An account with this id or email already exists', { status: 409 });
+    }
+
+    const storedAccount = { ...account };
+    this.#accounts.set(account.id, storedAccount);
+    if (email) {
+      this.#accountIdsByEmail.set(email, account.id);
+    }
+    return this.findById(account.id);
+  }
+
+  /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async upsert(account) {
     const existing = this.#accounts.get(account.id);
     const existingEmail = normalizeEmail(existing?.email);
@@ -44,6 +69,16 @@ export class InMemoryAccountStore extends AccountStore {
       this.#accountIdsByEmail.set(storedEmail, account.id);
     }
     return this.findById(account.id);
+  }
+
+  /** @param {string} id @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHash(id, expectedHash, passwordHash) {
+    const account = this.#accounts.get(id);
+    if (!account || account.passwordHash !== expectedHash) {
+      return false;
+    }
+    account.passwordHash = passwordHash;
+    return true;
   }
 
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */

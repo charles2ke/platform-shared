@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createJwtKeyring, createLoginThrottle, decodeToken, InMemoryAccountStore, verifyToken } from '../src/auth/index.js';
+import { createJwtKeyring, createLoginThrottle, decodeToken, hashPassword, InMemoryAccountStore, verifyToken } from '../src/auth/index.js';
 import { CHANNELS, DELIVERY_STATUS, MockChannelAdapter } from '../src/notifications/index.js';
 import { createBasaIntegration } from '../examples/basa.js';
 import { createSocialPlatform } from '../examples/social.js';
@@ -34,6 +34,12 @@ test('social example signs in with scrypt password hashes and keyring-signed tok
     .register({ id: 'user-5', email: 'Ada@Example.com', password, roles: ['admin'] });
   assert.deepEqual(registered, { id: 'user-5', email: 'Ada@Example.com', roles: ['member'] });
   assert.equal((await accountStore.findById('user-5')).password, undefined);
+  await assert.rejects(
+    createSocialPlatform({ jwtSecret, accountStore, passwordOptions: { cost: 2 ** 10 } })
+      .register({ id: 'user-5', email: 'new@example.com', password }),
+    { code: 'AUTH_ACCOUNT_EXISTS', status: 409 }
+  );
+  assert.equal((await accountStore.findById('user-5')).email, 'Ada@Example.com');
 
   // Later deployment: a rotated signing keyring and a higher scrypt cost.
   const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k2', secret: 'rotated-example-secret-long-enough-xyz' }, { id: 'k1', secret: jwtSecret }] });
@@ -61,6 +67,37 @@ test('social example counts sign-in attempts up front so concurrent guesses hit 
   assert.deepEqual(results.map((result) => result.reason?.code), [
     'AUTH_INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS', 'AUTH_LOGIN_LOCKED', 'AUTH_LOGIN_LOCKED'
   ]);
+});
+
+test('social registration allows only one concurrent account with the same email', async () => {
+  const social = createSocialPlatform({ jwtSecret, passwordOptions: { cost: 2 ** 10 } });
+  const registrations = await Promise.allSettled([
+    social.register({ id: 'user-8', email: 'same@example.com', password: 'first password' }),
+    social.register({ id: 'user-9', email: 'SAME@example.com', password: 'second password' })
+  ]);
+  assert.equal(registrations.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(registrations.filter((result) => result.reason?.code === 'AUTH_ACCOUNT_EXISTS').length, 1);
+});
+
+test('social login rehash does not overwrite a concurrent password reset or role update', async () => {
+  const passwordOptions = { cost: 2 ** 10 };
+  const oldHash = await hashPassword('old password', passwordOptions);
+  const resetHash = await hashPassword('new password', passwordOptions);
+  class ConcurrentlyResetAccountStore extends InMemoryAccountStore {
+    async updatePasswordHash(id, expectedHash, passwordHash) {
+      const current = await this.findById(id);
+      await this.upsert({ ...current, roles: ['member'], passwordHash: resetHash });
+      return super.updatePasswordHash(id, expectedHash, passwordHash);
+    }
+  }
+  const accountStore = new ConcurrentlyResetAccountStore();
+  await accountStore.upsert({ id: 'user-10', email: 'reset@example.com', roles: ['admin'], passwordHash: oldHash });
+  const social = createSocialPlatform({ jwtSecret, accountStore, passwordOptions: { cost: 2 ** 11 } });
+
+  await social.signIn({ email: 'reset@example.com', password: 'old password' });
+  const account = await accountStore.findById('user-10');
+  assert.equal(account.passwordHash, resetHash);
+  assert.deepEqual(account.roles, ['member']);
 });
 
 test('workout example enforces role permissions and dispatches scheduled nudges', async () => {
