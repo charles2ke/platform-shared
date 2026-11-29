@@ -29,6 +29,14 @@ security, persistence, and secret storage. The library provides:
 
 - HS256 JWT issuing/verification built on Node's `crypto` with constant-time
   signature comparison, and explicit `issuer`/`audience`/expiry checks.
+- Signing-key rotation through `createJwtKeyring()`: tokens carry the signing key
+  id (`kid`), verification uses only the key that id names, unknown ids are
+  rejected, and secrets are held in private fields that never serialize.
+- Password hashing with salted scrypt (`hashPassword()`/`verifyPassword()`, OWASP
+  parameters by default) and constant-time comparison. Wrong passwords cost about
+  the same scrypt work for unknown accounts and for hashes with older, cheaper
+  settings as for current ones, so login timing does not readily reveal which
+  accounts exist.
 - Refresh-token rotation with replay detection that revokes the affected sessions.
 - Synchronous token revocation stores so guards cannot be bypassed by an
   unawaited promise.
@@ -41,7 +49,14 @@ security, persistence, and secret storage. The library provides:
 ## Operational requirements for consumers
 
 - Set `PLATFORM_JWT_SECRET` to at least 32 random characters; never commit it.
-- Rotate the JWT secret and treat rotation as a forced logout event.
+- Rotate JWT signing keys with a `createJwtKeyring()` keyring: add the new key to
+  every instance, switch `activeKeyId` to it, and remove the old key once the
+  refresh-token TTL has passed. Remove a leaked key immediately; sessions signed
+  with it end.
+- Store passwords only as `hashPassword()` hashes and raise the scrypt cost over
+  time, never lower it. Protect login endpoints with `createLoginThrottle()`,
+  recording each attempt before awaiting the password check, and provision memory
+  for concurrent logins (each default scrypt hash uses about 128 MiB).
 - Back token revocation with a shared cache/store when running multiple instances;
   the in-memory store is per-process only.
 - Keep access-token TTLs short (the default is 900 seconds) and prefer rotation
@@ -51,8 +66,8 @@ security, persistence, and secret storage. The library provides:
 
 ## Automated controls in this repository
 
-- CI runs the full test suite and syntax checks on every push to `main` and every pull
-  request targeting `main`.
+- CI runs the full test suite and syntax checks on Node 22, 24, and 26 on every push
+  to `main` and every pull request targeting `main`.
 - CodeQL runs through GitHub code scanning default setup on push to `main`, pull
   requests targeting `main`, and weekly.
 - Dependabot watches npm and GitHub Actions versions weekly.

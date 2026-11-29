@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AccountStore, authorize, createAccessPolicy, revokeSession, toAccessPolicy, decodeToken, describeToken, createAuthGuard, createRoleRegistry, getBearerToken, InMemoryAccountStore, InMemoryTokenRevocationStore, issueToken, issueTokenPair, protect, refreshAccessToken, resolvePrincipal, rotateTokenPair, TokenRevocationStore, verifyToken } from '../src/auth/index.js';
+import { AccountStore, authorize, createAccessPolicy, createJwtKeyring, hashPassword, needsRehash, revokeSession, toAccessPolicy, decodeToken, describeToken, createAuthGuard, createRoleRegistry, getBearerToken, InMemoryAccountStore, InMemoryTokenRevocationStore, issueToken, issueTokenPair, protect, refreshAccessToken, resolvePrincipal, rotateTokenPair, TokenRevocationStore, verifyPassword, verifyToken } from '../src/auth/index.js';
+import { redact } from '../src/shared/index.js';
 
 const secret = 'test-secret-that-is-long-enough-for-hmac';
 
@@ -376,4 +377,127 @@ test('access policies validate their configuration and optional principals', () 
   assert.equal(toAccessPolicy(undefined), undefined);
   assert.equal(toAccessPolicy(optional), optional);
   assert.throws(() => toAccessPolicy({ 'job.run': { roles: ['worker'] } }).enforce('job.run', { id: 'j', roles: [] }), { code: 'AUTH_FORBIDDEN' });
+});
+
+const previousSecret = 'previous-secret-that-is-long-enough-abc';
+const currentSecret = 'current-secret-that-is-long-enough-abcd';
+const encodeSegment = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+
+test('JWT keyrings sign with the active key id and verify with the key it names', () => {
+  const keyring = createJwtKeyring({ keys: [{ id: '2026-11', secret: currentSecret }, { id: '2026-05', secret: previousSecret }] });
+  const token = issueToken({ subject: 'user-kid', keyring });
+
+  assert.deepEqual(decodeToken(token).header, { alg: 'HS256', typ: 'JWT', kid: '2026-11' });
+  assert.equal(verifyToken(token, { keyring }).sub, 'user-kid');
+  assert.equal(decodeToken(issueToken({ subject: 'user-plain', secret })).header.kid, undefined);
+
+  // Tokens signed with a plain secret before the keyring existed have no kid.
+  assert.equal(verifyToken(issueToken({ subject: 'user-legacy', secret: previousSecret }), { keyring }).sub, 'user-legacy');
+
+  // A kid pins verification to that key; other ring keys are not tried.
+  const wrongKey = issueToken({ subject: 'user-wrong-key', keyring: createJwtKeyring({ keys: [{ id: '2026-11', secret: previousSecret }] }) });
+  assert.throws(() => verifyToken(wrongKey, { keyring }), { code: 'AUTH_INVALID_SIGNATURE', status: 401 });
+  const unknownKey = issueToken({ subject: 'user-unknown-key', keyring: createJwtKeyring({ keys: [{ id: '2025-11', secret: currentSecret }] }) });
+  assert.throws(() => verifyToken(unknownKey, { keyring }), { code: 'AUTH_UNKNOWN_KEY_ID', status: 401 });
+  assert.throws(() => verifyToken(`${encodeSegment({ alg: 'HS256', kid: 7 })}.e30.sig`, { keyring }), { code: 'AUTH_INVALID_TOKEN', status: 401 });
+  assert.throws(() => verifyToken(`${encodeSegment(null)}.e30.sig`, { keyring }), { code: 'AUTH_UNSUPPORTED_ALGORITHM', status: 401 });
+});
+
+test('rotating JWT signing keys keeps existing sessions signed in', () => {
+  const revocationStore = new InMemoryTokenRevocationStore();
+  const pair = issueTokenPair({ subject: 'user-key-rotation', roles: ['member'], keyring: createJwtKeyring({ keys: [{ id: 'k1', secret: previousSecret }] }) });
+
+  // The new key signs; the previous key still verifies outstanding tokens.
+  const keyring = createJwtKeyring({ keys: [{ id: 'k1', secret: previousSecret }, { id: 'k2', secret: currentSecret }], activeKeyId: 'k2' });
+  assert.equal(createAuthGuard({ keyring })({ headers: { authorization: `Bearer ${pair.accessToken}` } }).id, 'user-key-rotation');
+  assert.equal(decodeToken(refreshAccessToken(pair.refreshToken, { keyring })).header.kid, 'k2');
+  const rotated = rotateTokenPair(pair.refreshToken, { keyring, revocationStore });
+  assert.equal(decodeToken(rotated.accessToken).header.kid, 'k2');
+
+  // After the previous key is removed, only re-signed sessions verify.
+  const retired = createJwtKeyring({ keys: [{ id: 'k2', secret: currentSecret }] });
+  assert.equal(verifyToken(rotated.refreshToken, { keyring: retired, expectedUse: 'refresh', revocationStore }).sub, 'user-key-rotation');
+  assert.throws(() => verifyToken(pair.accessToken, { keyring: retired }), { code: 'AUTH_UNKNOWN_KEY_ID' });
+});
+
+test('JWT keyrings validate their keys and keep secrets out of serialization', () => {
+  const key = { id: 'k1', secret };
+  assert.throws(() => createJwtKeyring(undefined), { code: 'AUTH_INVALID_KEYRING', status: 500 });
+  assert.throws(() => createJwtKeyring({ keys: [] }), { code: 'AUTH_INVALID_KEYRING' });
+  assert.throws(() => createJwtKeyring({ keys: [{ id: '', secret }] }), { code: 'AUTH_INVALID_KEYRING' });
+  assert.throws(() => createJwtKeyring({ keys: [key, key] }), { code: 'AUTH_INVALID_KEYRING' });
+  assert.throws(() => createJwtKeyring({ keys: [{ id: 'k1', secret: 'a'.repeat(31) }] }), { code: 'AUTH_INVALID_KEYRING' });
+  assert.throws(() => createJwtKeyring({ keys: [key], activeKeyId: 'k2' }), { code: 'AUTH_INVALID_KEYRING' });
+
+  const keyring = createJwtKeyring({ keys: [key] });
+  assert.equal(JSON.stringify(keyring), '{}');
+  assert.throws(() => issueToken({ subject: 'user-1', secret, keyring }), { code: 'AUTH_INVALID_KEYRING' });
+  assert.throws(() => verifyToken(issueToken({ subject: 'user-1', keyring }), { keyring: { activeKeyId: 'k1', keyIds: ['k1'] } }), { code: 'AUTH_INVALID_KEYRING' });
+});
+
+const fastPasswordHash = { cost: 2 ** 10 };
+
+test('hashes passwords with salted scrypt and verifies them in constant time', async () => {
+  const hash = await hashPassword('correct horse battery staple', fastPasswordHash);
+
+  assert.match(hash, /^\$scrypt\$ln=10,r=8,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}$/);
+  assert.notEqual(await hashPassword('correct horse battery staple', fastPasswordHash), hash);
+  assert.equal(await verifyPassword('correct horse battery staple', hash, fastPasswordHash), true);
+  assert.equal(await verifyPassword('correct horse battery stapler', hash, fastPasswordHash), false);
+  // NFKC normalization: full-width letters match their ASCII form.
+  assert.equal(await verifyPassword('ｃｏｒｒｅｃｔ horse battery staple', hash, fastPasswordHash), true);
+  assert.equal(await verifyPassword('', hash, fastPasswordHash), false);
+  // Unknown accounts still pay the scrypt cost before failing.
+  assert.equal(await verifyPassword('correct horse battery staple', undefined, fastPasswordHash), false);
+  assert.deepEqual(redact({ passwordHash: hash }), { passwordHash: '[redacted]' });
+});
+
+test('password hashes default to OWASP scrypt settings and flag outdated settings for rehash', async () => {
+  const hash = await hashPassword('default-settings');
+  assert.match(hash, /^\$scrypt\$ln=17,r=8,p=1\$/);
+  assert.equal(await verifyPassword('default-settings', hash), true);
+  assert.equal(needsRehash(hash), false);
+
+  const weaker = await hashPassword('default-settings', fastPasswordHash);
+  assert.equal(needsRehash(weaker), true);
+  assert.equal(needsRehash(weaker, fastPasswordHash), false);
+  // Stored hashes verify with their own settings after the target changes.
+  assert.equal(await verifyPassword('default-settings', weaker), true);
+});
+
+test('failed checks against hashes with cheaper settings are padded to the target scrypt work', async () => {
+  const cheaper = await hashPassword('correct horse battery staple', fastPasswordHash);
+  const target = { cost: 2 ** 14 };
+  const unknownMs = [];
+  const paddedMs = [];
+  for (let i = 0; i < 3; i += 1) {
+    let started = performance.now();
+    assert.equal(await verifyPassword('wrong', undefined, target), false);
+    unknownMs.push(performance.now() - started);
+    started = performance.now();
+    assert.equal(await verifyPassword('wrong', cheaper, target), false);
+    paddedMs.push(performance.now() - started);
+  }
+
+  const median = (samples) => samples.sort((a, b) => a - b)[1];
+  const [unknown, padded] = [median(unknownMs), median(paddedMs)];
+  // Unpadded, the 2^10 hash would fail about 16x faster than the 2^14 unknown-account path.
+  assert.ok(padded > unknown / 2, `padded ${padded.toFixed(1)} ms vs unknown account ${unknown.toFixed(1)} ms`);
+});
+
+test('password helpers reject invalid passwords, settings, and stored hashes', async () => {
+  await assert.rejects(hashPassword('', fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
+  await assert.rejects(hashPassword('x'.repeat(1025), fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
+  await assert.rejects(verifyPassword(undefined, null, fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
+  await assert.rejects(hashPassword('pw', { cost: 1000 }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS', status: 500 });
+  await assert.rejects(hashPassword('pw', { cost: 2 ** 21 }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS' });
+  await assert.rejects(hashPassword('pw', { blockSize: 0 }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS' });
+  // OpenSSL needs N < 2^(16r): surface a structured error, not ERR_CRYPTO_INVALID_SCRYPT_PARAMS.
+  await assert.rejects(hashPassword('pw', { cost: 2 ** 16, blockSize: 1 }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS' });
+
+  const hash = await hashPassword('pw', fastPasswordHash);
+  await assert.rejects(verifyPassword('pw', hash.replace('ln=10', 'ln=25'), fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD_HASH', status: 500 });
+  await assert.rejects(verifyPassword('pw', hash.replace('ln=10,r=8', 'ln=16,r=1'), fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD_HASH' });
+  await assert.rejects(verifyPassword('pw', '$2b$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234', fastPasswordHash), { code: 'AUTH_INVALID_PASSWORD_HASH' });
+  assert.throws(() => needsRehash('plaintext'), { code: 'AUTH_INVALID_PASSWORD_HASH' });
 });

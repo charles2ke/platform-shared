@@ -5,7 +5,7 @@ Shared platform foundations for authentication, profiles, and notifications acro
 Documentation site: <https://charles2ke.github.io/platform-shared/> (published from `docs/`).
 
 - **Runtime:** Node.js >= 22, ES modules, zero runtime dependencies.
-- **Quality gates:** CI test matrix (Node 22 and 24), syntax checks, `npm audit`, CodeQL default setup, Dependabot for npm and GitHub Actions.
+- **Quality gates:** CI test matrix (Node 22, 24, and 26), syntax checks, `npm audit`, CodeQL default setup, Dependabot for npm and GitHub Actions.
 - **Governance:** [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), issue/PR templates, and `CODEOWNERS`.
 
 ## Architecture overview
@@ -14,7 +14,7 @@ This package is intentionally framework-light and dependency-free. Core business
 
 ```text
 src/
-  auth/            JWT issuing/verification, refresh pattern, route guards, RBAC helpers
+  auth/            JWT issuing/verification, signing-key rotation, refresh pattern, route guards, RBAC helpers, password hashing
   profile/         Canonical profile model validation plus CRUD service and memory adapter
   notifications/   Unified send/schedule API, template rendering, channel adapters
   shared/          Environment config, structured errors, logging hooks
@@ -27,6 +27,7 @@ examples/          Integration stubs for social, travel, workout, and basa
 ### Auth
 
 - Issues and verifies HMAC SHA-256 JWT access and refresh tokens.
+- `createJwtKeyring({ keys: [{ id, secret }], activeKeyId })` rotates signing keys without logging users out. Pass `keyring` instead of `secret` to `issueToken()`, `verifyToken()`, `issueTokenPair()`, `refreshAccessToken()`, `rotateTokenPair()`, or `createAuthGuard()`. New tokens are signed with the active key and carry its id in the JWT `kid` header; verification uses only the key that `kid` names (unknown ids fail with `AUTH_UNKNOWN_KEY_ID`, 401). Tokens without a `kid` (issued with a plain `secret`) are checked against every key, so adopting a keyring is seamless. Passing both `secret` and `keyring` fails with `AUTH_INVALID_KEYRING` (500). Secrets live in private fields and never serialize.
 - Covers the full token lifecycle: `issueTokenPair()`, `refreshAccessToken()`, `rotateTokenPair()` for refresh-token rotation, and revocation through a `TokenRevocationStore`.
 - `rotateTokenPair()` detects refresh-token replay: presenting an already-rotated refresh token revokes every session for the subject (unless `revokeSubjectOnReuse: false`), invokes the optional `onReuseDetected({ subject, payload })` hook, and throws `AUTH_REFRESH_TOKEN_REUSED`.
 - `decodeToken()` inspects a token without verifying it (logging/debugging only), and `describeToken()` summarizes a verified payload (`issuedAt`, `expiresAt`, `expiresInSeconds`, `expired`) for session/introspection endpoints.
@@ -37,7 +38,8 @@ examples/          Integration stubs for social, travel, workout, and basa
 - Role inheritance also applies to role checks: `registry.rolesFor()` expands inherited roles and `resolvePrincipal()` stores them on `principal.effectiveRoles` (token `roles` stay untouched), so a `coach` that inherits `athlete` satisfies `{ roles: ['athlete'] }`.
 - `createAccessPolicy({ 'profile.update': { permissions: ['profile:write'] } })` maps action names to requirements so RBAC is enforced inside services, jobs, and queue consumers, not only on HTTP routes. `ProfileService` and `NotificationService` accept the resulting `policy` (or a plain requirement map) and a `roleRegistry`; callers then pass `{ principal }` per call. Actions without requirements stay open; a missing principal fails with `AUTH_PRINCIPAL_REQUIRED` unless `requirePrincipal: false`.
 - Exposes an `AccountStore` interface plus an `InMemoryAccountStore` default; `MongoAccountStore` (in `storage`) is a persistent adapter with case-insensitive `findByEmail()` backed by a unique index (duplicate emails fail with `AUTH_ACCOUNT_EMAIL_CONFLICT`, 409).
-- `createLoginThrottle({ maxAttempts, windowMs, lockoutMs, maxEntries })` slows password guessing: `recordFailure(key)` counts failures per caller-chosen key (account, IP, or both), `assertAllowed(key)` throws `AUTH_LOGIN_LOCKED` (429, `details.retryAfterSeconds`) while a key is locked out, and `recordSuccess(key)` clears it. It is synchronous, in-process, and memory-bounded; scaled-out deployments that need a shared view should provide a shared implementation of the same methods.
+- `hashPassword(password)`, `verifyPassword(password, hash)`, and `needsRehash(hash)` store passwords as salted scrypt hashes in PHC format (`$scrypt$ln=17,r=8,p=1$<salt>$<hash>`), using Node's built-in `crypto`. Defaults follow OWASP (N=2^17, r=8, p=1): each hash uses about 128 MiB of memory and runs on the libuv threadpool (about 0.3 s in local measurements). Override with `{ cost, blockSize, parallelization }`. Passwords are NFKC-normalized and limited to 1,024 characters, and comparison is constant-time. Pass `undefined` as the hash for unknown accounts: `verifyPassword()` still runs scrypt at the target settings before returning `false`, and a wrong password checked against a hash with cheaper settings gets extra scrypt work to match, so failed checks take about the same time whether or not the account exists. Raise the cost over time but do not lower it: hashes stored with costlier settings than the target are not padded. Hashes record their own settings, so older hashes keep verifying after the defaults change; call `needsRehash()` after a successful login to upgrade them. Malformed stored hashes fail with `AUTH_INVALID_PASSWORD_HASH` (500), and `passwordHash` fields are redacted from logs.
+- `createLoginThrottle({ maxAttempts, windowMs, lockoutMs, maxEntries })` slows password guessing: `recordFailure(key)` counts failures per caller-chosen key (account, IP, or both), `assertAllowed(key)` throws `AUTH_LOGIN_LOCKED` (429, `details.retryAfterSeconds`) while a key is locked out, and `recordSuccess(key)` clears it. Call `recordFailure()` before awaiting the password check, not after; otherwise concurrent guesses all pass `assertAllowed()` before any failure is counted. It is synchronous, in-process, and memory-bounded; scaled-out deployments that need a shared view should provide a shared implementation of the same methods.
 
 ### Profile
 
@@ -175,6 +177,32 @@ revocationStore.revokeToken(principal.claims);        // single token
 revocationStore.revokeSubject('user-123');            // everywhere
 ```
 
+### Rotate JWT signing keys without logging users out
+
+```js
+import { createAuthGuard, createJwtKeyring, issueTokenPair } from '@charles2ke/platform-shared/auth';
+
+// Key ids are yours to choose; the library reads no keyring environment variables.
+const keyring = createJwtKeyring({
+  activeKeyId: '2026-11',
+  keys: [
+    { id: '2026-11', secret: process.env.JWT_KEY_2026_11 },
+    { id: '2026-05', secret: process.env.JWT_KEY_2026_05 } // previous key, verify only
+  ]
+});
+
+const tokens = issueTokenPair({ subject: 'user-123', roles: ['member'], keyring, issuer: 'platform-shared', audience: 'social' });
+const guard = createAuthGuard({ keyring, issuer: 'platform-shared', audience: 'social', revocationStore });
+```
+
+Rotation procedure:
+
+1. Add the new key to every instance while `activeKeyId` still names the current key, so no instance sees a `kid` it does not know.
+2. Switch `activeKeyId` to the new key. Outstanding tokens keep verifying with the previous key, and `rotateTokenPair()` re-signs sessions with the new one.
+3. Remove the previous key once the longest token TTL has passed (refresh tokens: 30 days by default). Tokens still signed with it then fail with `AUTH_UNKNOWN_KEY_ID`.
+
+To adopt a keyring, make the current `PLATFORM_JWT_SECRET` the first key: existing tokens have no `kid` and keep verifying. If a key leaks, remove it right away; sessions signed with it end.
+
 ### Enforce RBAC inside services, jobs, and consumers
 
 ```js
@@ -268,21 +296,31 @@ await notifications.send({
 });
 ```
 
-### Throttle failed logins
+### Hash passwords and throttle failed logins
 
 ```js
-import { createLoginThrottle } from '@charles2ke/platform-shared/auth';
+import { createLoginThrottle, hashPassword, needsRehash, verifyPassword } from '@charles2ke/platform-shared/auth';
+
+// Sign-up: store only the hash.
+await accounts.upsert({ id, email, passwordHash: await hashPassword(password) });
 
 const throttle = createLoginThrottle({ maxAttempts: 5, windowMs: 15 * 60_000, lockoutMs: 15 * 60_000 });
 
-function login(email, password, ip) {
+async function login(email, password, ip) {
   const keys = [`account:${email.toLowerCase()}`, `ip:${ip}`];
   keys.forEach((key) => throttle.assertAllowed(key)); // throws AUTH_LOGIN_LOCKED (429)
-  if (!checkPassword(email, password)) {
-    keys.forEach((key) => throttle.recordFailure(key));
+  // Count the attempt before any await, so concurrent guesses cannot all pass assertAllowed().
+  keys.forEach((key) => throttle.recordFailure(key));
+  const account = await accounts.findByEmail(email);
+  // Unknown emails still run scrypt, so timing does not reveal which accounts exist.
+  if (!(await verifyPassword(password, account?.passwordHash))) {
     throw new Error('Invalid credentials');
   }
   keys.forEach((key) => throttle.recordSuccess(key));
+  if (needsRehash(account.passwordHash)) {
+    await accounts.upsert({ ...account, passwordHash: await hashPassword(password) });
+  }
+  return account;
 }
 ```
 
@@ -373,7 +411,7 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, and `exam
 
 | Example | Shows |
 | --- | --- |
-| `social.js` | Login, guarded routes (including Express middleware), refresh-token rotation with replay detection, session introspection, session/single-token/global logout, role registry. |
+| `social.js` | Password sign-up and sign-in (scrypt hashes, login throttling, rehash on login), keyring-signed tokens, guarded routes (including Express middleware), refresh-token rotation with replay detection, session introspection, session/single-token/global logout, role registry. |
 | `workout.js` | Role-derived and inherited-role permissions, `authorize()` in service code, scheduled push nudges with exponential backoff, cancellation, and dead lettering. |
 | `travel.js` | Immediate and scheduled multi-channel reminders drained by `createNotificationWorker()`, plus pending listing, cancellation, dead-letter capture, and replay. |
 | `basa.js` | RBAC-guarded order operations, policy-enforced profile CRUD (`createAccessPolicy()`), and scheduled email/SMS order updates with pending listing and cancellation. |
@@ -437,10 +475,11 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 
 ### Dependencies and supported runtimes
 
-- The package has **no runtime dependencies** and no build-time dependencies, so there is no
-  transitive supply-chain surface to patch. A committed `package-lock.json` keeps installs
-  reproducible, and `npm audit --omit=dev --audit-level=high` runs in CI and reports no advisories.
-- `engines.node` is `>=22`; CI verifies Node 22 and Node 24.
+- The package has **no runtime dependencies**, so there is no transitive runtime supply-chain
+  surface to patch. Its only dev dependency is `typescript`, which generates the type declarations.
+  A committed `package-lock.json` keeps installs reproducible, and
+  `npm audit --omit=dev --audit-level=high` runs in CI and reports no advisories.
+- `engines.node` is `>=22`; CI verifies Node 22, 24, and 26, and runs the dependency audit on Node 26.
 - Dependabot watches npm and GitHub Actions weekly, and all workflows pin the latest stable major
   versions of the actions they use.
 
@@ -448,7 +487,7 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 
 | Control | Where | Trigger |
 | --- | --- | --- |
-| Tests + syntax checks on Node 22/24 | `.github/workflows/ci.yml` | push, pull request, manual |
+| Tests + syntax checks on Node 22/24/26 | `.github/workflows/ci.yml` | push, pull request, manual |
 | Production dependency audit | `.github/workflows/ci.yml` | push, pull request, manual |
 | CodeQL analysis | GitHub code scanning default setup | push, pull request, weekly |
 | Dependency version updates | `.github/dependabot.yml` | weekly |
@@ -460,6 +499,11 @@ Workflows declare least-privilege `permissions` and check out without persisting
 
 - HS256 signatures are compared in constant time, and `issuer`, `audience`, and expiry claims are
   verified explicitly.
+- JWT keyrings verify a token only with the key its `kid` names, reject unknown key ids, and keep
+  secrets in private fields.
+- Passwords are hashed with salted scrypt and compared in constant time; unknown accounts and
+  hashes with older, cheaper settings cost about the same scrypt work as other wrong passwords, and
+  `passwordHash` fields are redacted from logs.
 - Refresh-token rotation detects replay and revokes the affected sessions.
 - Revocation stores are synchronous, so a guard cannot be bypassed by an unawaited promise.
 - Access policies are action-keyed, so the same requirements apply to HTTP routes, jobs, and queue
@@ -470,7 +514,8 @@ Workflows declare least-privilege `permissions` and check out without persisting
 
 ### Operator checklist
 
-- [ ] `PLATFORM_JWT_SECRET` is at least 32 random characters, stored in a secret manager, and rotated on a schedule.
+- [ ] `PLATFORM_JWT_SECRET` is at least 32 random characters, stored in a secret manager, and rotated on a schedule through a `createJwtKeyring()` keyring.
+- [ ] Passwords are stored only as `hashPassword()` hashes, and login endpoints use `createLoginThrottle()`, recording each attempt before the password check.
 - [ ] Token revocation is backed by a shared store or cache when running more than one instance.
 - [ ] Access-token TTLs stay short and refresh rotation is enabled.
 - [ ] TLS terminates in front of every guarded service.
@@ -489,6 +534,8 @@ whenever public behavior changes.
 ## Architecture decisions and next steps
 
 - JWT support is implemented with built-in Node `crypto` and HS256 to avoid introducing dependencies before provider decisions are made.
+- Signing keys rotate through `kid`-tagged keyrings, so changing a secret no longer forces every user to log in again.
+- Password hashing uses Node's built-in scrypt instead of bcrypt or Argon2 packages, keeping the package dependency-free; hashes are self-describing PHC strings so their cost can be raised over time.
 - Guards are request-shape based instead of Express/Fastify/Next specific, so each app can adapt them to its framework.
 - Store and channel adapters are constructor-injected to make persistence and provider migration explicit.
 - Notification scheduling supports in-memory queuing for local workflow depth; downstream apps should still connect production queues/schedulers through adapters.

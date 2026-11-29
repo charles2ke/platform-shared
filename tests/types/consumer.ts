@@ -3,13 +3,19 @@
 import {
   createAccessPolicy,
   createAuthGuard,
+  createJwtKeyring,
   createLoginThrottle,
   createRoleRegistry,
+  hashPassword,
   InMemoryTokenRevocationStore,
   issueTokenPair,
+  JwtKeyring,
+  needsRehash,
   revokeSession,
   rotateTokenPair,
-  verifyToken
+  verifyPassword,
+  verifyToken,
+  type PasswordHashOptions
 } from '@charles2ke/platform-shared/auth';
 import { CachedProfileStore, createRedisCache } from '@charles2ke/platform-shared/cache';
 import {
@@ -41,6 +47,21 @@ export async function smoke(): Promise<void> {
   const guard = createAuthGuard({ secret, revocationStore, roleRegistry });
   const authorization = ['Bearer', tokens.accessToken].join(' ');
   guard({ headers: { authorization } }, { permissions: ['profile:read'] });
+
+  const keyring: JwtKeyring = createJwtKeyring({ keys: [{ id: '2026-11', secret }, { id: '2026-05', secret }], activeKeyId: '2026-11' });
+  const activeKeyId: string = keyring.activeKeyId;
+  const keyIds: string[] = keyring.keyIds;
+  const keyringPair = rotateTokenPair(issueTokenPair({ subject: 'user-1', keyring }).refreshToken, { keyring, revocationStore });
+  verifyToken(keyringPair.accessToken, { keyring, expectedUse: 'access' });
+  createAuthGuard({ keyring, revocationStore, roleRegistry });
+  // @ts-expect-error pass either secret or keyring, not both
+  verifyToken(keyringPair.accessToken, { secret, keyring });
+
+  const passwordOptions: PasswordHashOptions = { cost: 2 ** 17, blockSize: 8, parallelization: 1 };
+  const passwordHash: string = await hashPassword('correct horse battery staple', passwordOptions);
+  const passwordMatches: boolean = await verifyPassword('correct horse battery staple', passwordHash, passwordOptions);
+  await verifyPassword('guess', undefined);
+  const rehash: boolean = needsRehash(passwordHash, passwordOptions);
 
   const throttle = createLoginThrottle({ maxAttempts: 5 });
   const state = throttle.recordFailure('account:user@example.com');
@@ -88,5 +109,5 @@ export async function smoke(): Promise<void> {
   const error: PlatformError = new PlatformError({ code: 'X', message: 'x' });
   platform.auth.issueToken({ subject: 'user-1', secret });
 
-  void [sessionId, allowed, retryAfterMs, ttl, deferred, error];
+  void [sessionId, allowed, retryAfterMs, ttl, deferred, error, activeKeyId, keyIds, passwordMatches, rehash];
 }

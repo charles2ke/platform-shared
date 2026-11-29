@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { verifyToken } from '../src/auth/index.js';
+import { createJwtKeyring, createLoginThrottle, decodeToken, InMemoryAccountStore, verifyToken } from '../src/auth/index.js';
 import { CHANNELS, DELIVERY_STATUS, MockChannelAdapter } from '../src/notifications/index.js';
 import { createBasaIntegration } from '../examples/basa.js';
 import { createSocialPlatform } from '../examples/social.js';
@@ -25,6 +25,42 @@ test('social example issues, guards, rotates, and revokes tokens', () => {
 
   social.logout(verifyToken(rotated.accessToken, { secret: jwtSecret, issuer: 'platform-shared', audience: 'social' }));
   assert.throws(() => social.requireMember(bearer(rotated.accessToken)), { code: 'AUTH_TOKEN_REVOKED' });
+});
+
+test('social example signs in with scrypt password hashes and keyring-signed tokens', async () => {
+  const accountStore = new InMemoryAccountStore();
+  const password = 'correct horse battery staple';
+  const registered = await createSocialPlatform({ jwtSecret, accountStore, passwordOptions: { cost: 2 ** 10 } })
+    .register({ id: 'user-5', email: 'Ada@Example.com', password });
+  assert.deepEqual(registered, { id: 'user-5', email: 'Ada@Example.com', roles: ['member'] });
+  assert.equal((await accountStore.findById('user-5')).password, undefined);
+
+  // Later deployment: a rotated signing keyring and a higher scrypt cost.
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k2', secret: 'rotated-example-secret-long-enough-xyz' }, { id: 'k1', secret: jwtSecret }] });
+  const social = createSocialPlatform({ jwtKeyring, accountStore, passwordOptions: { cost: 2 ** 11 }, loginThrottle: createLoginThrottle({ maxAttempts: 2 }) });
+  await assert.rejects(social.register({ id: 'user-6', email: 'ada@example.com', password }), { code: 'AUTH_ACCOUNT_EXISTS', status: 409 });
+
+  const tokens = await social.signIn({ email: 'ada@example.com', password });
+  assert.equal(decodeToken(tokens.accessToken).header.kid, 'k2');
+  assert.equal(social.requireMember(bearer(tokens.accessToken)).id, 'user-5');
+  assert.match((await accountStore.findById('user-5')).passwordHash, /^\$scrypt\$ln=11,r=8,p=1\$/);
+
+  await assert.rejects(social.signIn({ email: 'nobody@example.com', password }), { code: 'AUTH_INVALID_CREDENTIALS', status: 401 });
+  await assert.rejects(social.signIn({ email: 'ada@example.com', password: 'wrong' }), { code: 'AUTH_INVALID_CREDENTIALS' });
+  await assert.rejects(social.signIn({ email: 'ada@example.com', password: 'wrong' }), { code: 'AUTH_INVALID_CREDENTIALS' });
+  await assert.rejects(social.signIn({ email: 'ada@example.com', password }), { code: 'AUTH_LOGIN_LOCKED', status: 429 });
+});
+
+test('social example counts sign-in attempts up front so concurrent guesses hit the lockout', async () => {
+  const social = createSocialPlatform({ jwtSecret, passwordOptions: { cost: 2 ** 10 }, loginThrottle: createLoginThrottle({ maxAttempts: 3 }) });
+  const password = 'correct horse battery staple';
+  await social.register({ id: 'user-7', email: 'grace@example.com', password });
+
+  const guesses = ['guess-1', 'guess-2', 'guess-3', 'guess-4', password];
+  const results = await Promise.allSettled(guesses.map((guess) => social.signIn({ email: 'grace@example.com', password: guess })));
+  assert.deepEqual(results.map((result) => result.reason?.code), [
+    'AUTH_INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS', 'AUTH_INVALID_CREDENTIALS', 'AUTH_LOGIN_LOCKED', 'AUTH_LOGIN_LOCKED'
+  ]);
 });
 
 test('workout example enforces role permissions and dispatches scheduled nudges', async () => {

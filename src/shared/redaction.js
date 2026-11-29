@@ -18,6 +18,7 @@ export const SENSITIVE_KEYS = Object.freeze([
   'idtoken',
   'lastname',
   'password',
+  'passwordhash',
   'phone',
   'phonenumber',
   'refreshtoken',

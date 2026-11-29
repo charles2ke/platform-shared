@@ -30,17 +30,17 @@ export function getBearerToken(request) {
 }
 
 /**
- * @param {{secret: string, issuer?: string, audience?: string, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, revocationStore?: GuardTokenRevocationLike, roleRegistry?: any, clockToleranceSeconds?: number}} options
+ * @param {import('./jwt.js').SigningKeyOptions & {issuer?: string, audience?: string, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, revocationStore?: GuardTokenRevocationLike, roleRegistry?: any, clockToleranceSeconds?: number}} options
  * @returns {(request: AuthRequest, requirements?: any) => import('./rbac.js').Principal}
  */
-export function createAuthGuard({ secret, issuer, audience, logger = noopLogger, revocationStore, roleRegistry, clockToleranceSeconds = 0 } = {}) {
+export function createAuthGuard({ secret, keyring, issuer, audience, logger = noopLogger, revocationStore, roleRegistry, clockToleranceSeconds = 0 } = {}) {
   return function guard(request, requirements = {}) {
     const token = getBearerToken(request);
     if (!token) {
       throw createError('AUTH_MISSING_TOKEN', 'Access token is required', { status: 401 });
     }
 
-    const payload = verifyToken(token, { secret, issuer, audience, expectedUse: 'access', revocationStore, clockToleranceSeconds });
+    const payload = verifyToken(token, { secret, keyring, issuer, audience, expectedUse: 'access', revocationStore, clockToleranceSeconds });
     const principal = resolvePrincipal({
       id: payload.sub,
       sessionId: payload.sid,
