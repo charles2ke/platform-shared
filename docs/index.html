@@ -90,7 +90,8 @@
     <div class="badges">
       <span class="badge">Zero runtime dependencies</span>
       <span class="badge">Node.js &ge; 22 (ESM)</span>
-      <span class="badge">HS256 JWT + refresh rotation</span>
+      <span class="badge">HS256 JWT + key &amp; refresh rotation</span>
+      <span class="badge">scrypt password hashing</span>
       <span class="badge">RBAC policies</span>
       <span class="badge">CodeQL + Dependabot</span>
       <span class="badge">MIT licensed</span>
@@ -159,7 +160,7 @@ import { loadConfig, PlatformError } from '@charles2ke/platform-shared/shared';<
 </section>
 
 <section id="auth">
-  <h2>Auth: tokens, sessions, and RBAC</h2>
+  <h2>Auth: tokens, keys, passwords, sessions, and RBAC</h2>
   <div class="grid">
     <div class="card">
       <h3>Token lifecycle</h3>
@@ -168,6 +169,15 @@ import { loadConfig, PlatformError } from '@charles2ke/platform-shared/shared';<
         <li><code>refreshAccessToken()</code> verifies a refresh token and issues a new access token only, with no rotation or replay detection</li>
         <li><code>rotateTokenPair()</code> issues a new access/refresh pair and detects replay of an already-rotated refresh token, revoking the affected session (and optionally the subject)</li>
         <li><code>verifyToken()</code>, <code>decodeToken()</code>, <code>describeToken()</code></li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Signing-key rotation</h3>
+      <ul>
+        <li><code>createJwtKeyring()</code> signs with the active key and stamps its id as the <code>kid</code> header</li>
+        <li>Verification uses only the key the <code>kid</code> names; unknown ids fail (<code>AUTH_UNKNOWN_KEY_ID</code>, 401)</li>
+        <li>Tokens without a <code>kid</code> verify against every key, so adopting a keyring logs no one out</li>
+        <li>Pass <code>keyring</code> instead of <code>secret</code> to the token helpers and guards</li>
       </ul>
     </div>
     <div class="card">
@@ -189,10 +199,13 @@ import { loadConfig, PlatformError } from '@charles2ke/platform-shared/shared';<
       </ul>
     </div>
     <div class="card">
-      <h3>Login protection and accounts</h3>
+      <h3>Passwords, login protection, and accounts</h3>
       <ul>
+        <li><code>hashPassword()</code> / <code>verifyPassword()</code> salted scrypt with OWASP defaults and constant-time comparison</li>
+        <li>Wrong passwords cost about the same scrypt work for unknown emails and older, cheaper hashes, so timing does not readily reveal accounts</li>
+        <li><code>needsRehash()</code> upgrades stored hashes after a successful login</li>
         <li><code>createLoginThrottle()</code> locks a key after repeated failures (<code>AUTH_LOGIN_LOCKED</code>, 429)</li>
-        <li><code>recordFailure()</code> / <code>recordSuccess()</code> per account or IP key</li>
+        <li><code>recordFailure()</code> before the password check and <code>recordSuccess()</code> after, per account or IP key</li>
         <li><code>MongoAccountStore</code> persistent accounts with case-insensitive email lookup</li>
       </ul>
     </div>
@@ -243,6 +256,33 @@ const rotated = rotateTokenPair(tokens.refreshToken, {
 
 // Logout.
 revokeSession(principal.claims, { revocationStore });</code></pre>
+
+  <h3>Rotate signing keys and hash passwords</h3>
+<pre><code>import { createJwtKeyring, hashPassword, issueTokenPair, needsRehash, verifyPassword } from '@charles2ke/platform-shared/auth';
+
+// 1. Add the new key everywhere. 2. Switch activeKeyId. 3. Remove the old key after the refresh TTL.
+const keyring = createJwtKeyring({
+  activeKeyId: '2026-11',
+  keys: [
+    { id: '2026-11', secret: process.env.JWT_KEY_2026_11 },
+    { id: '2026-05', secret: process.env.JWT_KEY_2026_05 } // previous key, verify only
+  ]
+});
+
+// Sign-up inserts only; duplicate IDs/emails fail rather than replacing accounts.
+await accounts.insert({ id, email, passwordHash: await hashPassword(password) });
+
+// Sign-in: unknown emails still run scrypt, so timing does not reveal accounts.
+const account = await accounts.findByEmail(email);
+if (!(await verifyPassword(password, account?.passwordHash))) {
+  throw new Error('Invalid credentials');
+}
+if (needsRehash(account.passwordHash)) {
+  const passwordHash = await hashPassword(password);
+  // Compare-and-set changes only the hash; a concurrent password reset wins.
+  await accounts.updatePasswordHash(account.id, account.passwordHash, passwordHash);
+}
+const tokens = issueTokenPair({ subject: account.id, roles: account.roles, keyring });</code></pre>
 
   <h3>Policies that also apply to jobs and consumers</h3>
 <pre><code>import { createAccessPolicy } from '@charles2ke/platform-shared/auth';
@@ -429,6 +469,8 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
       <ul>
         <li>Constant-time JWT signature comparison</li>
         <li>Explicit issuer, audience, and expiry checks</li>
+        <li><code>kid</code>-pinned signing-key rotation with secrets in private fields</li>
+        <li>Salted scrypt password hashes, redacted from logs</li>
         <li>Synchronous revocation so guards cannot be bypassed</li>
         <li>Structured errors that do not leak internals</li>
       </ul>
@@ -436,7 +478,7 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
     <div class="card">
       <h3>Delivery quality</h3>
       <ul>
-        <li>CI matrix on Node 22 and 24</li>
+        <li>CI matrix on Node 22, 24, and 26</li>
         <li>Executable examples covered by tests</li>
         <li>Issue, PR, and ownership templates</li>
         <li>Semantic versioning with migration notes</li>
@@ -444,7 +486,9 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
     </div>
   </div>
   <p>
-    Operators must still set a 32+ character <code>PLATFORM_JWT_SECRET</code>, back revocation with
+    Operators must still set a 32+ character <code>PLATFORM_JWT_SECRET</code>, rotate signing keys
+    through a <code>createJwtKeyring()</code> keyring, store passwords only as
+    <code>hashPassword()</code> hashes, back revocation with
     a shared store across instances, keep access-token TTLs short, terminate TLS in front of
     guarded services, and monitor dead-letter records.
   </p>
@@ -475,7 +519,7 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
   <table>
     <thead><tr><th>Example</th><th>Shows</th></tr></thead>
     <tbody>
-      <tr><td><code>social.js</code></td><td>Login, guarded routes, refresh rotation with replay detection, session introspection, single/session/global logout, role registry.</td></tr>
+      <tr><td><code>social.js</code></td><td>Password sign-up and sign-in (scrypt hashes, login throttling, rehash on login), keyring-signed tokens, guarded routes, refresh rotation with replay detection, session introspection, single/session/global logout, role registry.</td></tr>
       <tr><td><code>workout.js</code></td><td>Inherited-role permissions, <code>authorize()</code> in service code, scheduled push nudges with backoff, cancellation, dead lettering.</td></tr>
       <tr><td><code>travel.js</code></td><td>Immediate and scheduled multi-channel reminders drained by a worker, pending listing, cancellation, dead-letter capture and replay.</td></tr>
       <tr><td><code>basa.js</code></td><td>RBAC-guarded order operations, policy-enforced profile CRUD, scheduled email/SMS order updates.</td></tr>

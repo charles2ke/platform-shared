@@ -220,7 +220,8 @@ export class MongoAccountStore extends AccountStore {
    */
   constructor({ collection, logger = noopLogger, timeoutMs, retry, breaker } = {}) {
     super();
-    if (!collection || typeof collection.findOne !== 'function' || typeof collection.replaceOne !== 'function') {
+    if (!collection || typeof collection.findOne !== 'function' || typeof collection.insertOne !== 'function' ||
+      typeof collection.replaceOne !== 'function' || typeof collection.updateOne !== 'function') {
       throw createError('MONGO_INVALID_COLLECTION', 'A MongoDB collection is required', { status: 500 });
     }
     this.#collection = collection;
@@ -246,6 +247,25 @@ export class MongoAccountStore extends AccountStore {
   }
 
   /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
+  async insert(account) {
+    assertSafeId(account?.id, 'account.id');
+    const { emailLower: _ignored, ...rest } = account;
+    const document = { ...rest, updatedAt: new Date().toISOString() };
+    if (typeof account.email === 'string' && account.email.length > 0) {
+      document.emailLower = account.email.toLowerCase();
+    }
+    try {
+      await this.#policy.execute(() => this.#collection.insertOne(document));
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        throw createError('AUTH_ACCOUNT_EXISTS', 'An account with this id or email already exists', { status: 409, details: { id: account.id } });
+      }
+      throw normalizeError(error, 'AUTH_ACCOUNT_STORE_FAILED');
+    }
+    return this.findById(account.id);
+  }
+
+  /** @param {{id: string, email?: string, [key: string]: any}} account @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async upsert(account) {
     assertSafeId(account?.id, 'account.id');
     const { emailLower: _ignored, ...rest } = account;
@@ -262,6 +282,16 @@ export class MongoAccountStore extends AccountStore {
       throw normalizeError(error, 'AUTH_ACCOUNT_STORE_FAILED');
     }
     return this.findById(account.id);
+  }
+
+  /** @param {string} id @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHash(id, expectedHash, passwordHash) {
+    assertSafeId(id);
+    const result = await this.#policy.execute(() => this.#collection.updateOne(
+      { id, passwordHash: expectedHash },
+      { $set: { passwordHash, updatedAt: new Date().toISOString() } }
+    ));
+    return result.matchedCount === 1;
   }
 
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */

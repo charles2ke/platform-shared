@@ -11,7 +11,121 @@ const MAX_TOKEN_LENGTH = 8192;
  * @typedef {Record<string, any>} TokenClaims
  * @typedef {TokenClaims & {sub?: string, roles?: string[], permissions?: string[], iss?: string, aud?: string, iat?: number, exp?: number, nbf?: number, jti?: string, sid?: string, token_use?: string}} TokenPayload
  * @typedef {{isRevoked?: (payload: TokenPayload) => boolean, revokeToken?: (payload: TokenPayload) => string, revokeSession?: (sessionId: string, options?: {expiresAt?: number}) => unknown, revokeSubject?: (subject: string, options?: {issuedBefore?: DateInput}) => unknown}} TokenRevocationLike
+ * @typedef {{id: string, secret: string}} JwtKey
+ * @typedef {{secret: string, keyring?: undefined} | {keyring: JwtKeyring, secret?: undefined}} SigningKeyOptions
  */
+
+// Lets this module read keyring secrets, which stay private to JwtKeyring
+// instances; assigned once by the class's static block.
+let readKeyring;
+
+/**
+ * HS256 signing keys identified by key id (`kid`). New tokens are signed with
+ * the active key and carry its id in the JWT header; verification picks the
+ * key named by that id, so retired keys keep verifying outstanding tokens until
+ * they are removed. Secrets are held in private fields and never exposed.
+ */
+export class JwtKeyring {
+  /** @type {Map<string, string>} */
+  #secrets = new Map();
+  /** @type {string} */
+  #activeKeyId;
+
+  static {
+    readKeyring = (value) => (value !== null && typeof value === 'object' && #secrets in value
+      ? { activeKeyId: value.#activeKeyId, secrets: value.#secrets }
+      : undefined);
+  }
+
+  /**
+   * @param {{keys: JwtKey[], activeKeyId?: string}} options `activeKeyId` defaults to the first key.
+   */
+  constructor(options) {
+    const { keys, activeKeyId } = options ?? {};
+    if (!Array.isArray(keys) || keys.length === 0) {
+      throw keyringError('A JWT keyring needs at least one { id, secret } key');
+    }
+    for (const key of keys) {
+      const id = key?.id;
+      if (typeof id !== 'string' || id.length === 0) {
+        throw keyringError('Every JWT keyring key needs a non-empty string id');
+      }
+      if (this.#secrets.has(id)) {
+        throw keyringError(`JWT keyring key id "${id}" is duplicated`);
+      }
+      if (typeof key.secret !== 'string' || key.secret.length < 32) {
+        throw keyringError(`JWT keyring key "${id}" needs a secret of at least 32 characters`);
+      }
+      this.#secrets.set(id, key.secret);
+    }
+
+    const active = activeKeyId ?? keys[0].id;
+    if (!this.#secrets.has(active)) {
+      throw keyringError('activeKeyId must match a JWT keyring key id');
+    }
+    this.#activeKeyId = active;
+  }
+
+  /** Key id stamped as `kid` on newly issued tokens. @returns {string} */
+  get activeKeyId() {
+    return this.#activeKeyId;
+  }
+
+  /** Key ids accepted during verification, in configuration order. @returns {string[]} */
+  get keyIds() {
+    return [...this.#secrets.keys()];
+  }
+}
+
+/**
+ * @param {{keys: JwtKey[], activeKeyId?: string}} options
+ * @returns {JwtKeyring}
+ */
+export function createJwtKeyring(options) {
+  return new JwtKeyring(options);
+}
+
+function keyringError(message) {
+  return createError('AUTH_INVALID_KEYRING', message, { status: 500 });
+}
+
+/**
+ * Validates the key options. Returns the keyring's internals, or undefined when
+ * a plain secret is used.
+ */
+function resolveKeyring({ secret, keyring }) {
+  if (keyring === undefined || keyring === null) {
+    assertSecret(secret);
+    return undefined;
+  }
+  if (secret !== undefined && secret !== null) {
+    throw keyringError('Pass either secret or keyring, not both');
+  }
+  const internals = readKeyring(keyring);
+  if (internals === undefined) {
+    throw keyringError('keyring must be created with createJwtKeyring()');
+  }
+  return internals;
+}
+
+/**
+ * Picks the keyring secrets that may have signed a token. A `kid` must name a
+ * known key; tokens without one (signed with a plain secret before the keyring
+ * was adopted) are checked against every key.
+ */
+function secretsForHeader(secrets, header) {
+  if (header.kid === undefined) {
+    return [...secrets.values()];
+  }
+  if (typeof header.kid !== 'string') {
+    throw createError('AUTH_INVALID_TOKEN', 'Token key id must be a string', { status: 401 });
+  }
+  const secret = secrets.get(header.kid);
+  if (secret === undefined) {
+    throw createError('AUTH_UNKNOWN_KEY_ID', 'Token signing key is not recognized', { status: 401 });
+  }
+  return [secret];
+}
 
 function base64UrlEncode(value) {
   const buffer = typeof value === 'string' ? Buffer.from(value) : Buffer.from(JSON.stringify(value));
@@ -28,6 +142,11 @@ function base64UrlJson(value) {
 
 function sign(input, secret) {
   return createHmac('sha256', secret).update(input).digest('base64url');
+}
+
+function signatureMatches(signingInput, secret, providedBytes) {
+  const expectedBytes = textEncoder.encode(sign(signingInput, secret));
+  return expectedBytes.length === providedBytes.length && timingSafeEqual(expectedBytes, providedBytes);
 }
 
 function assertSecret(secret) {
@@ -50,11 +169,14 @@ function secondsNow(now = new Date()) {
 }
 
 /**
- * @param {{subject: string, secret: string, roles?: string[], permissions?: string[], claims?: TokenClaims, issuer?: string, audience?: string, ttlSeconds?: number, now?: Date, tokenUse?: string}} options
+ * Signs with `secret`, or with the active key of `keyring` (stamping its id as
+ * the `kid` header). Pass exactly one of them.
+ *
+ * @param {SigningKeyOptions & {subject: string, roles?: string[], permissions?: string[], claims?: TokenClaims, issuer?: string, audience?: string, ttlSeconds?: number, now?: Date, tokenUse?: string}} options
  * @returns {string}
  */
-export function issueToken({ subject, roles = [], permissions = [], claims = {}, secret, issuer, audience, ttlSeconds = 900, now = new Date(), tokenUse = 'access' }) {
-  assertSecret(secret);
+export function issueToken({ subject, roles = [], permissions = [], claims = {}, secret, keyring, issuer, audience, ttlSeconds = 900, now = new Date(), tokenUse = 'access' }) {
+  const ring = resolveKeyring({ secret, keyring });
   if (!subject) {
     throw createError('AUTH_MISSING_SUBJECT', 'Token subject is required', { status: 400 });
   }
@@ -73,19 +195,25 @@ export function issueToken({ subject, roles = [], permissions = [], claims = {},
     token_use: tokenUse
   }).filter(([, value]) => value !== undefined));
 
-  const encodedHeader = base64UrlEncode({ alg: 'HS256', typ: 'JWT' });
+  const encodedHeader = base64UrlEncode(ring === undefined
+    ? { alg: 'HS256', typ: 'JWT' }
+    : { alg: 'HS256', typ: 'JWT', kid: ring.activeKeyId });
   const encodedPayload = base64UrlEncode(payload);
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  return `${signingInput}.${sign(signingInput, secret)}`;
+  const signingSecret = ring === undefined ? secret : ring.secrets.get(ring.activeKeyId);
+  return `${signingInput}.${sign(signingInput, signingSecret)}`;
 }
 
 /**
+ * Verifies with `secret`, or with the `keyring` key named by the token's `kid`
+ * header (tokens without a `kid` are checked against every keyring key).
+ *
  * @param {any} token
- * @param {{secret: string, issuer?: string, audience?: string, now?: Date, clockToleranceSeconds?: number, expectedUse?: string, revocationStore?: TokenRevocationLike}} options
+ * @param {SigningKeyOptions & {issuer?: string, audience?: string, now?: Date, clockToleranceSeconds?: number, expectedUse?: string, revocationStore?: TokenRevocationLike}} options
  * @returns {TokenPayload}
  */
-export function verifyToken(token, { secret, issuer, audience, now = new Date(), clockToleranceSeconds = 0, expectedUse, revocationStore } = {}) {
-  assertSecret(secret);
+export function verifyToken(token, { secret, keyring, issuer, audience, now = new Date(), clockToleranceSeconds = 0, expectedUse, revocationStore } = {}) {
+  const ring = resolveKeyring({ secret, keyring });
   assertTokenShape(token);
 
   const parts = token.split('.');
@@ -95,15 +223,14 @@ export function verifyToken(token, { secret, issuer, audience, now = new Date(),
 
   const [encodedHeader, encodedPayload, providedSignature] = parts;
   const header = base64UrlJson(encodedHeader);
-  if (header.alg !== 'HS256') {
+  if (header?.alg !== 'HS256') {
     throw createError('AUTH_UNSUPPORTED_ALGORITHM', 'Only HS256 JWTs are supported', { status: 401 });
   }
 
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const expectedSignature = sign(signingInput, secret);
-  const expectedBytes = textEncoder.encode(expectedSignature);
   const providedBytes = textEncoder.encode(providedSignature);
-  if (expectedBytes.length !== providedBytes.length || !timingSafeEqual(expectedBytes, providedBytes)) {
+  const candidates = ring === undefined ? [secret] : secretsForHeader(ring.secrets, header);
+  if (!candidates.some((candidate) => signatureMatches(signingInput, candidate, providedBytes))) {
     throw createError('AUTH_INVALID_SIGNATURE', 'Token signature is invalid', { status: 401 });
   }
 
@@ -196,22 +323,22 @@ export function describeToken(payload, { now = new Date() } = {}) {
  * tokens can be revoked together on logout or refresh-token replay.
  */
 /**
- * @param {{subject: string, secret: string, roles?: string[], permissions?: string[], claims?: TokenClaims, issuer?: string, audience?: string, accessTokenTtlSeconds?: number, refreshTokenTtlSeconds?: number, now?: Date, sessionId?: string}} options
+ * @param {SigningKeyOptions & {subject: string, roles?: string[], permissions?: string[], claims?: TokenClaims, issuer?: string, audience?: string, accessTokenTtlSeconds?: number, refreshTokenTtlSeconds?: number, now?: Date, sessionId?: string}} options
  * @returns {{sessionId: string, accessToken: string, refreshToken: string}}
  */
-export function issueTokenPair({ subject, roles = [], permissions = [], claims = {}, secret, issuer, audience, accessTokenTtlSeconds = 900, refreshTokenTtlSeconds = 2_592_000, now = new Date(), sessionId }) {
+export function issueTokenPair({ subject, roles = [], permissions = [], claims = {}, secret, keyring, issuer, audience, accessTokenTtlSeconds = 900, refreshTokenTtlSeconds = 2_592_000, now = new Date(), sessionId }) {
   const session = sessionId ?? claims.sid ?? randomUUID();
   const sharedClaims = { ...claims, sid: session };
   return {
     sessionId: session,
-    accessToken: issueToken({ subject, roles, permissions, claims: { ...sharedClaims, jti: undefined }, secret, issuer, audience, ttlSeconds: accessTokenTtlSeconds, now, tokenUse: 'access' }),
-    refreshToken: issueToken({ subject, roles, permissions, claims: { ...sharedClaims, jti: undefined }, secret, issuer, audience, ttlSeconds: refreshTokenTtlSeconds, now, tokenUse: 'refresh' })
+    accessToken: issueToken({ subject, roles, permissions, claims: { ...sharedClaims, jti: undefined }, secret, keyring, issuer, audience, ttlSeconds: accessTokenTtlSeconds, now, tokenUse: 'access' }),
+    refreshToken: issueToken({ subject, roles, permissions, claims: { ...sharedClaims, jti: undefined }, secret, keyring, issuer, audience, ttlSeconds: refreshTokenTtlSeconds, now, tokenUse: 'refresh' })
   };
 }
 
 /**
  * @param {string} refreshToken
- * @param {{secret: string, issuer?: string, audience?: string, accessTokenTtlSeconds?: number, now?: Date, clockToleranceSeconds?: number, revocationStore?: TokenRevocationLike}} options
+ * @param {SigningKeyOptions & {issuer?: string, audience?: string, accessTokenTtlSeconds?: number, now?: Date, clockToleranceSeconds?: number, revocationStore?: TokenRevocationLike}} options
  * @returns {string}
  */
 export function refreshAccessToken(refreshToken, options = {}) {
@@ -232,10 +359,13 @@ export function refreshAccessToken(refreshToken, options = {}) {
  * verifying, every session for the subject is revoked (unless
  * `revokeSubjectOnReuse` is false), the optional `onReuseDetected` hook runs,
  * and an `AUTH_REFRESH_TOKEN_REUSED` error is thrown.
+ *
+ * With a `keyring`, the new pair is signed with the active key, so rotation
+ * moves sessions off retired keys.
  */
 /**
  * @param {string} refreshToken
- * @param {{secret: string, issuer?: string, audience?: string, accessTokenTtlSeconds?: number, refreshTokenTtlSeconds?: number, now?: DateInput, clockToleranceSeconds?: number, revocationStore?: TokenRevocationLike, roles?: string[], permissions?: string[], claims?: TokenClaims, sessionId?: string, onReuseDetected?: (event: {subject?: string, sessionId?: string, payload: TokenPayload}) => unknown, revokeSubjectOnReuse?: boolean}} options
+ * @param {SigningKeyOptions & {issuer?: string, audience?: string, accessTokenTtlSeconds?: number, refreshTokenTtlSeconds?: number, now?: DateInput, clockToleranceSeconds?: number, revocationStore?: TokenRevocationLike, roles?: string[], permissions?: string[], claims?: TokenClaims, sessionId?: string, onReuseDetected?: (event: {subject?: string, sessionId?: string, payload: TokenPayload}) => unknown, revokeSubjectOnReuse?: boolean}} options
  * @returns {{sessionId: string, accessToken: string, refreshToken: string, rotatedFrom: TokenPayload}}
  */
 export function rotateTokenPair(refreshToken, options = {}) {
@@ -266,6 +396,7 @@ export function rotateTokenPair(refreshToken, options = {}) {
     permissions: permissions ?? payload.permissions ?? [],
     claims: claims ?? {},
     secret: options.secret,
+    keyring: options.keyring,
     issuer: options.issuer,
     audience: options.audience,
     accessTokenTtlSeconds: options.accessTokenTtlSeconds ?? 900,
@@ -312,6 +443,7 @@ function issueAccessTokenFromRefreshPayload(payload, options) {
     permissions: payload.permissions ?? [],
     claims: typeof payload.sid === 'string' ? { sid: payload.sid } : {},
     secret: options.secret,
+    keyring: options.keyring,
     issuer: options.issuer,
     audience: options.audience,
     ttlSeconds: options.accessTokenTtlSeconds ?? 900,

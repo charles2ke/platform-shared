@@ -118,6 +118,11 @@ function fakeCollection({ uniqueFields = [] } = {}) {
       return { matchedCount: index >= 0 ? 1 : 0 };
     },
     async insertOne(document) {
+      for (const field of uniqueFields) {
+        if (document[field] !== undefined && documents.some((candidate) => candidate[field] === document[field])) {
+          throw Object.assign(new Error('E11000 duplicate key'), { code: 11000 });
+        }
+      }
       documents.push(structuredClone(document));
     },
     async updateOne(filter, update) {
@@ -126,6 +131,10 @@ function fakeCollection({ uniqueFields = [] } = {}) {
       Object.assign(document, structuredClone(update.$set));
       for (const field of Object.keys(update.$unset ?? {})) delete document[field];
       return { matchedCount: 1 };
+    },
+    async createIndex(fields, { unique } = {}) {
+      if (unique) uniqueFields.push(...Object.keys(fields));
+      return Object.keys(fields).join('_');
     },
     find(filter) {
       this.filters.push(filter);
@@ -158,6 +167,37 @@ test('MongoAccountStore upserts accounts and finds them by case-insensitive emai
   await store.upsert({ id: 'acct-1', email: 'new@example.com' });
   assert.equal(await store.findByEmail('user@example.com'), undefined);
   assert.equal((await store.findById('acct-1')).email, 'new@example.com');
+});
+
+test('MongoAccountStore inserts without replacing and conditionally updates only password hashes', async () => {
+  const collection = fakeCollection();
+  const store = new MongoAccountStore({ collection });
+  assert.equal(await store.ensureIndexes(), true);
+
+  await store.insert({ id: 'acct-1', email: 'User@Example.com', roles: ['member'], passwordHash: 'original' });
+  await assert.rejects(
+    () => store.insert({ id: 'acct-1', email: 'other@example.com', passwordHash: 'attacker' }),
+    { code: 'AUTH_ACCOUNT_EXISTS', status: 409 }
+  );
+  await assert.rejects(
+    () => store.insert({ id: 'acct-2', email: 'user@example.com', passwordHash: 'duplicate' }),
+    { code: 'AUTH_ACCOUNT_EXISTS', status: 409 }
+  );
+
+  assert.equal(await store.updatePasswordHash('acct-1', 'stale', 'rehash'), false);
+  assert.equal(await store.updatePasswordHash('acct-1', 'original', 'rehash'), true);
+  const account = await store.findById('acct-1');
+  assert.deepEqual({
+    id: account.id,
+    email: account.email,
+    roles: account.roles,
+    passwordHash: account.passwordHash
+  }, {
+    id: 'acct-1',
+    email: 'User@Example.com',
+    roles: ['member'],
+    passwordHash: 'rehash'
+  });
 });
 
 test('MongoAccountStore never retries duplicate emails when a custom retry predicate allows retries', async () => {
