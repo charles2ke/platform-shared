@@ -1,4 +1,5 @@
 import { hashPassword, needsRehash, verifyPassword } from '../src/auth/index.js';
+import { createError } from '../src/shared/index.js';
 
 const SCRYPT_PREFIX = '$scrypt$';
 
@@ -18,8 +19,11 @@ const SCRYPT_PREFIX = '$scrypt$';
  * @returns {Promise<{valid: boolean, upgradedHash?: string}>}
  */
 export async function verifyAndUpgradePassword(password, storedHash, { verifyLegacyHash, passwordOptions } = {}) {
+  if (typeof password !== 'string') {
+    throw createError('AUTH_INVALID_PASSWORD', 'Password must be a string', { status: 400 });
+  }
   if (typeof storedHash === 'string' && !storedHash.startsWith(SCRYPT_PREFIX)) {
-    if (typeof password !== 'string' || typeof verifyLegacyHash !== 'function' || !(await verifyLegacyHash(password, storedHash))) {
+    if (typeof verifyLegacyHash !== 'function' || !(await verifyLegacyHash(password, storedHash))) {
       return { valid: false };
     }
     return { valid: true, upgradedHash: await hashPassword(password, passwordOptions) };

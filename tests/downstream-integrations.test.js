@@ -31,6 +31,15 @@ test('password migration verifies legacy hashes and upgrades them to scrypt', as
   assert.deepEqual(await verifyAndUpgradePassword(password, undefined, { passwordOptions }), { valid: false });
 });
 
+test('password migration rejects non-string passwords consistently for all account types', async () => {
+  const hash = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  for (const input of [undefined, null, 123, {}]) {
+    for (const storedHash of [undefined, fakeBcryptHash(password), hash.upgradedHash]) {
+      await assert.rejects(verifyAndUpgradePassword(input, storedHash, { verifyLegacyHash: verifyFakeBcrypt, passwordOptions }), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
+    }
+  }
+});
+
 test('open-tax-break signs in bcrypt accounts, upgrades them, and guards cookie or header tokens', async () => {
   const accountStore = new InMemoryAccountStore();
   await accountStore.insert({ id: '1', email: 'filer@example.com', role: 'user', passwordHash: fakeBcryptHash(password) });
