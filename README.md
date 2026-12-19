@@ -499,10 +499,11 @@ Survey of the other `charles2ke` repositories (December 2026), based on each rep
 | `Open-Baby-Model` | Express 5, SQLite, ESM, Node >= 20 | `runtime`, `shared` config/errors, `auth` throttling in place of `express-rate-limit`. |
 | `Open-Card` | Dependency-free Node HTTP server (CommonJS, Node >= 18) | `src/server.js` has its own `/health` route, per-address rate limiter, and JSON audit log; it authenticates with opaque API keys, not JWTs. Could use `runtime` health/metrics and `shared` logger/redaction/errors. |
 | `Open-Workflows` | Dependency-free Node HTTP server (CommonJS, Node >= 18.17) | Already implements its own `/healthz`, `/readyz`, `/metrics`, timeouts, and graceful shutdown in `server.js`; `runtime` and `shared` could replace them. |
+| `Night-Sky` | Static browser site plus an ESM Node >= 20 MCP server (`package.json`, `mcp/server.js`) | The stdio server reads and caches bundled astronomy data; `shared` resilience may help with external lookups, but there is no apparent auth, profile, or notification overlap. Raise Node to >= 22 for direct import; the browser site cannot import the package. |
 
 ### Not a fit for direct import
 
-- Browser-only or static sites: `5-Mins`, `Advantage`, `Beat-It`, `Glue`, `Heal`, `Night-Sky` (static site plus an MCP server), `Open-Farming`, `Open-Philanthropy`, `Open-Portfolio-Watcher`, `Open-Recorder`, `X-Big-Brother`.
+- Browser-only or static sites: `5-Mins`, `Advantage`, `Beat-It`, `Glue`, `Heal`, `Open-Farming`, `Open-Philanthropy`, `Open-Portfolio-Watcher`, `Open-Recorder`, `X-Big-Brother`.
 - Non-Node backends that could only align on token claims, role names, and notification payloads, or call a Node service over HTTP: `Nakshatra` (.NET; users, email/SMS/webhook notifications, Mongo/Redis/Kafka), `Pixel` and `SI` (Python/FastAPI), `Crabs` (Python; multi-channel alerts with retries), `Open-Mail` (Go).
 - No overlapping functionality: `Aero`, `Agent-Chaos-Monkey`, `Charles2ke` (profile repository), `GitDB`, `Jarvis`, `Message-Flow`, `Open-Design-Patterns`, `TIT-OS`, `TITO`.
 
