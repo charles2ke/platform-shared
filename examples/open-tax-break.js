@@ -1,5 +1,5 @@
-import { authorize, createAccessPolicy, createAuthGuard, createLoginThrottle, createRoleRegistry, hashPassword, InMemoryAccountStore, InMemoryTokenRevocationStore, issueTokenPair, revokeSession, rotateTokenPair } from '../src/auth/index.js';
-import { createExpressAuthMiddleware } from '../src/adapters/index.js';
+import { authorize, createAccessPolicy, createAuthGuard, createLoginThrottle, createRoleRegistry, hashPassword, InMemoryAccountStore, InMemoryTokenRevocationStore, issueTokenPair, resolvePrincipal, revokeSession, rotateTokenPair, verifyToken } from '../src/auth/index.js';
+import { toHttpErrorResponse } from '../src/adapters/index.js';
 import { ProfileService } from '../src/profile/index.js';
 import { createError } from '../src/shared/index.js';
 import { verifyAndUpgradePassword } from './password-migration.js';
@@ -57,7 +57,32 @@ function rolesOf(account) {
 export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore = new InMemoryAccountStore(), verifyLegacyHash, passwordOptions, loginThrottle = createLoginThrottle(), profileStore, revocationStore = new InMemoryTokenRevocationStore(), audience = 'open-tax-break' }) {
   const tokenOptions = { secret: jwtSecret, keyring: jwtKeyring, issuer: 'platform-shared', audience };
   const guard = createAuthGuard({ ...tokenOptions, revocationStore, roleRegistry: TAX_BREAK_ROLES });
-  const authenticate = (request, requirements) => guard(withCookieToken(request), requirements);
+  const currentAccount = async (id) => {
+    const account = await accountStore.findById(id);
+    if (!account) {
+      throw createError('AUTH_ACCOUNT_NOT_FOUND', 'Account no longer exists', { status: 401 });
+    }
+    return account;
+  };
+  const authenticate = async (request, requirements) => {
+    const tokenPrincipal = guard(withCookieToken(request));
+    const account = await currentAccount(tokenPrincipal.id);
+    const principal = resolvePrincipal({ ...tokenPrincipal, roles: rolesOf(account), permissions: [] }, TAX_BREAK_ROLES);
+    return authorize(principal, requirements);
+  };
+  const middleware = (requirements) => async (request, response, next) => {
+    try {
+      request.principal = await authenticate(request, requirements);
+    } catch (error) {
+      const { status, body } = toHttpErrorResponse(error);
+      if (typeof response?.status === 'function' && typeof response?.json === 'function') {
+        response.status(status).json(body);
+        return;
+      }
+      return next(error);
+    }
+    next();
+  };
   const profiles = new ProfileService({ store: profileStore, policy: TAX_BREAK_PROFILE_POLICY });
 
   // Users manage only their own taxpayer profile; admins (`*`) manage any.
@@ -77,8 +102,8 @@ export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore 
     requireUser: (request) => authenticate(request, { roles: ['user', 'admin'] }),
     requireAdmin: (request) => authenticate(request, { roles: ['admin'] }),
     // Drop-in replacements for `requireAuth` and `requireAdmin`; the principal is on `req.principal`.
-    requireAuthMiddleware: createExpressAuthMiddleware(authenticate, { requirements: { roles: ['user', 'admin'] } }),
-    requireAdminMiddleware: createExpressAuthMiddleware(authenticate, { requirements: { roles: ['admin'] } }),
+    requireAuthMiddleware: middleware({ roles: ['user', 'admin'] }),
+    requireAdminMiddleware: middleware({ roles: ['admin'] }),
     // Self-registration always gets the `user` role, whatever the caller sends.
     register: async ({ id, email, password }) => {
       const account = await accountStore.insert({ id, email, roles: ['user'], passwordHash: await hashPassword(password, passwordOptions) });
@@ -101,11 +126,15 @@ export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore 
       }
       return issueTokenPair({ subject: account.id, roles: rolesOf(account), claims: { email: account.email }, ...tokenOptions });
     },
-    refresh: (refreshToken) => rotateTokenPair(refreshToken, { ...tokenOptions, revocationStore }),
+    refresh: async (refreshToken) => {
+      const payload = verifyToken(refreshToken, { ...tokenOptions, expectedUse: 'refresh' });
+      const account = await currentAccount(payload.sub);
+      return rotateTokenPair(refreshToken, { ...tokenOptions, revocationStore, roles: rolesOf(account), permissions: [] });
+    },
     // Unlike the current 7-day cookie JWT, signing out ends the session server-side.
-    logout: (request) => revokeSession(authenticate(request).claims, { revocationStore }),
+    logout: async (request) => revokeSession((await authenticate(request)).claims, { revocationStore }),
     saveTaxpayerProfile: async (request, input) => {
-      const principal = assertOwnProfile(authenticate(request), input.id);
+      const principal = assertOwnProfile(await authenticate(request), input.id);
       const existing = await profiles.get(input.id, { principal }).catch((error) => {
         if (error?.code === 'PROFILE_NOT_FOUND') {
           return undefined;
@@ -117,7 +146,7 @@ export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore 
         : profiles.create(input, { principal });
     },
     readTaxpayerProfile: async (request, id) => {
-      const principal = assertOwnProfile(authenticate(request), id);
+      const principal = assertOwnProfile(await authenticate(request), id);
       return profiles.get(id, { principal });
     }
   };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createLoginThrottle, decodeToken, InMemoryAccountStore } from '../src/auth/index.js';
+import { createLoginThrottle, decodeToken, InMemoryAccountStore, issueTokenPair } from '../src/auth/index.js';
 import { CHANNELS, DELIVERY_STATUS, MockChannelAdapter } from '../src/notifications/index.js';
 import { createLegacyIntegration } from '../examples/legacy.js';
 import { createTaxBreakIntegration, TAX_BREAK_COOKIE } from '../examples/open-tax-break.js';
@@ -43,21 +43,53 @@ test('open-tax-break signs in bcrypt accounts, upgrades them, and guards cookie 
   assert.equal(decodeToken(tokens.accessToken).payload.email, 'filer@example.com');
 
   const cookieRequest = { headers: {}, cookies: { [TAX_BREAK_COOKIE]: tokens.accessToken } };
-  assert.equal(taxBreak.requireUser(cookieRequest).id, '1');
-  assert.equal(taxBreak.requireUser(bearer(tokens.accessToken)).id, '1');
-  assert.throws(() => taxBreak.requireAdmin(cookieRequest), { code: 'AUTH_FORBIDDEN', status: 403 });
-  assert.throws(() => taxBreak.requireUser({ headers: {}, cookies: {} }), { code: 'AUTH_MISSING_TOKEN', status: 401 });
+  assert.equal((await taxBreak.requireUser(cookieRequest)).id, '1');
+  assert.equal((await taxBreak.requireUser(bearer(tokens.accessToken))).id, '1');
+  await assert.rejects(taxBreak.requireAdmin(cookieRequest), { code: 'AUTH_FORBIDDEN', status: 403 });
+  await assert.rejects(taxBreak.requireUser({ headers: {}, cookies: {} }), { code: 'AUTH_MISSING_TOKEN', status: 401 });
 
   const adminTokens = await taxBreak.signIn({ email: 'admin@example.com', password });
-  assert.equal(taxBreak.requireAdmin(bearer(adminTokens.accessToken)).id, '2');
+  assert.equal((await taxBreak.requireAdmin(bearer(adminTokens.accessToken))).id, '2');
 
   // Signing in again uses the upgraded scrypt hash.
   await taxBreak.signIn({ email: 'filer@example.com', password });
 
-  taxBreak.logout(cookieRequest);
-  assert.throws(() => taxBreak.requireUser(cookieRequest), { code: 'AUTH_TOKEN_REVOKED' });
+  await taxBreak.logout(cookieRequest);
+  await assert.rejects(taxBreak.requireUser(cookieRequest), { code: 'AUTH_TOKEN_REVOKED' });
   // A refresh token from a revoked session is treated as reuse.
-  assert.throws(() => taxBreak.refresh(tokens.refreshToken), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
+  await assert.rejects(taxBreak.refresh(tokens.refreshToken), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
+});
+
+test('open-tax-break uses current account roles and rejects deleted accounts on requests and refresh', async () => {
+  const accountStore = new InMemoryAccountStore();
+  const account = { id: '2', email: 'admin@example.com', role: 'admin', passwordHash: fakeBcryptHash(password) };
+  await accountStore.insert(account);
+  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const tokens = await taxBreak.signIn({ email: account.email, password });
+  const request = bearer(tokens.accessToken);
+  assert.equal((await taxBreak.requireAdmin(request)).id, account.id);
+
+  await accountStore.upsert({ ...account, role: 'user' });
+  await assert.rejects(taxBreak.requireAdmin(request), { code: 'AUTH_FORBIDDEN', status: 403 });
+  assert.deepEqual((await taxBreak.requireUser(request)).roles, ['user']);
+  await assert.rejects(taxBreak.readTaxpayerProfile(request, 'another-user'), { code: 'AUTH_FORBIDDEN' });
+  const forbidden = { statusCode: 0, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; } };
+  await taxBreak.requireAdminMiddleware(request, forbidden, () => assert.fail('Demoted account was authorized'));
+  assert.equal(forbidden.statusCode, 403);
+  const privilegedTokens = issueTokenPair({ subject: account.id, roles: ['admin'], permissions: ['*'], secret: jwtSecret, issuer: 'platform-shared', audience: 'open-tax-break' });
+  await assert.rejects(taxBreak.authenticate(bearer(privilegedTokens.accessToken), { permissions: ['profile:manage-any'] }), { code: 'AUTH_FORBIDDEN' });
+  const refreshed = await taxBreak.refresh(privilegedTokens.refreshToken);
+  assert.deepEqual(decodeToken(refreshed.accessToken).payload.roles, ['user']);
+  assert.deepEqual(decodeToken(refreshed.accessToken).payload.permissions, []);
+  await assert.rejects(taxBreak.requireAdmin(bearer(refreshed.accessToken)), { code: 'AUTH_FORBIDDEN' });
+
+  accountStore.findById = async () => undefined;
+  await assert.rejects(taxBreak.requireUser(request), { code: 'AUTH_ACCOUNT_NOT_FOUND', status: 401 });
+  await assert.rejects(taxBreak.refresh(tokens.refreshToken), { code: 'AUTH_ACCOUNT_NOT_FOUND', status: 401 });
+  await assert.rejects(taxBreak.refresh(refreshed.refreshToken), { code: 'AUTH_ACCOUNT_NOT_FOUND', status: 401 });
+  const response = { statusCode: 0, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; } };
+  await taxBreak.requireAuthMiddleware(request, response, () => assert.fail('Deleted account was authorized'));
+  assert.equal(response.statusCode, 401);
 });
 
 test('open-tax-break registers users only, throttles guesses, and mounts Express middleware', async () => {
@@ -71,12 +103,12 @@ test('open-tax-break registers users only, throttles guesses, and mounts Express
   const tokens = createTaxBreakIntegration({ jwtSecret, accountStore: taxBreak.accountStore, passwordOptions }).signIn({ email: 'new@example.com', password });
   const request = { headers: {}, cookies: { [TAX_BREAK_COOKIE]: (await tokens).accessToken } };
   let nextCalls = 0;
-  taxBreak.requireAuthMiddleware(request, {}, () => { nextCalls += 1; });
+  await taxBreak.requireAuthMiddleware(request, {}, () => { nextCalls += 1; });
   assert.equal(request.principal.id, '3');
   assert.equal(nextCalls, 1);
 
   const response = { statusCode: 0, body: undefined, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; } };
-  taxBreak.requireAdminMiddleware(request, response, () => { nextCalls += 1; });
+  await taxBreak.requireAdminMiddleware(request, response, () => { nextCalls += 1; });
   assert.equal(response.statusCode, 403);
   assert.equal(nextCalls, 1);
 });

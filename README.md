@@ -458,7 +458,7 @@ Start from `examples/open-tax-break.js`. These steps are changes in the Open-Tax
 - [ ] Add `@charles2ke/platform-shared` to `server/package.json` (Node >= 22).
 - [ ] Back an account store with the existing users table (`findByEmail`, `findById`, `insert`, compare-and-swap `updatePasswordHash`) and pass `verifyLegacyHash: bcrypt.compare` so bcrypt accounts are rehashed with scrypt on their next sign-in; remove `bcryptjs` once all hashes are upgraded.
 - [ ] Replace `server/src/auth/jwt.ts` with `signIn`/`refresh`/`logout`, keep setting the `tax_break_token` cookie, and keep `lusca` CSRF protection on cookie-authenticated, state-changing routes. Existing `jsonwebtoken` cookies stop verifying at cut-over, so users sign in again.
-- [ ] Mount `requireAuthMiddleware`/`requireAdminMiddleware` in place of `requireAuth`/`requireAdmin`; handlers read `req.principal.id` instead of `req.user.userId`.
+- [ ] Mount the async `requireAuthMiddleware`/`requireAdminMiddleware` in place of `requireAuth`/`requireAdmin`; handlers read `req.principal.id` instead of `req.user.userId`. Each request and refresh reloads the account, so the store must return current roles and missing accounts immediately; await direct calls to authentication, refresh, and logout. Authorize with the resolved principal, not the original token's `claims.roles` or `claims.permissions`.
 - [ ] Persist the token revocation store and profiles in the app database (the in-memory stores are single-process).
 
 ### legacy
