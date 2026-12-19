@@ -448,6 +448,39 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, and `exam
 - [ ] Route order updates through email/SMS adapters.
 - [ ] Add commerce-specific permissions and persistent stores.
 
+## Other repositories that could use shared components
+
+Survey of the other `charles2ke` repositories (December 2026), based on each repository's package manifests and source layout. No repository depends on `platform-shared` yet. The package needs a Node.js >= 22 server-side process, so browser-only apps and non-Node services cannot import it directly.
+
+### Current named consumers
+
+`travel`, `workout`, and `basa` are currently static/browser apps (HTML, client-side JavaScript, Capacitor for `workout`) with no server-side process, so the checklists above apply once they gain a Node.js backend. `social` has a Fastify API and worker (`apps/api`) whose dashboard sessions are HMAC tokens derived from a single admin token (`apps/api/src/auth.ts`); shared auth fits once it needs per-user accounts, roles, or cross-instance session revocation.
+
+### Strong candidates
+
+| Repository | Stack | Overlap today | Shared modules |
+| --- | --- | --- | --- |
+| `Open-Tax-Break` | Express 5 API in `server/` (TypeScript) | Own JWT, password, and admin-role checks via `jsonwebtoken` and `bcryptjs` (`server/src/auth/jwt.ts`, `password.ts`, `middleware.ts`), `express-rate-limit`, `express-session` | `auth` (tokens, guard, RBAC, password hashing, login throttling), `profile` |
+| `Legacy` | Express 5, ESM, Node >= 24 | `argon2` passwords and moderator role (`src/app.js`, `scripts/bootstrap-moderator.js`), `express-session`, `express-rate-limit`, `nodemailer` email (`src/mailer.js`) | `auth` (password hashing, login throttling, RBAC), `notifications` (email), `profile`, `shared` config |
+| `Open-Enterprise-Force` | Fastify 5 server in `apps/server`, ESM, Node >= 24 | Role/permission principal (`apps/server/src/platform/principal.ts`), in-app notifications (`notifications.ts`), users, MFA/OIDC/SSO modules | `notifications` (email/push channels, scheduling, retries), `auth` (RBAC, access policies), `profile`; keep SAML/OIDC/MFA in the app |
+
+### Partial candidates
+
+| Repository | Stack | Possible reuse |
+| --- | --- | --- |
+| `GraphQL` | Express 5 + Apollo Server, ESM, Node >= 20 | Has its own `src/cache`, `src/config`, `src/observability`, `src/streaming`; could use `cache`, `streaming`, `shared`, and `auth` for resolvers. |
+| `Open-Trading` | Vite/Electron app with a Node server (`scripts/server.js`, `src/server/`), MongoDB, OpenID Connect | `storage` (MongoDB), `runtime` health/metrics, `shared` resilience; price alerts could use `notifications`. |
+| `TITO-Docs` | Express 5 + Hocuspocus/WebSockets, ESM, Node >= 24 | `runtime`, `shared` config/logger/resilience; `auth` guard for document access. |
+| `Open-Baby-Model` | Express 5, SQLite, ESM, Node >= 20 | `runtime`, `shared` config/errors, `auth` throttling in place of `express-rate-limit`. |
+| `Open-Card` | Dependency-free Node HTTP server (CommonJS, Node >= 18) | `src/server.js` has its own `/health` route, per-address rate limiter, and JSON audit log; it authenticates with opaque API keys, not JWTs. Could use `runtime` health/metrics and `shared` logger/redaction/errors. |
+| `Open-Workflows` | Dependency-free Node HTTP server (CommonJS, Node >= 18.17) | Already implements its own `/healthz`, `/readyz`, `/metrics`, timeouts, and graceful shutdown in `server.js`; `runtime` and `shared` could replace them. |
+
+### Not a fit for direct import
+
+- Browser-only or static sites: `5-Mins`, `Advantage`, `Beat-It`, `Glue`, `Heal`, `Night-Sky` (static site plus an MCP server), `Open-Farming`, `Open-Philanthropy`, `Open-Portfolio-Watcher`, `Open-Recorder`, `X-Big-Brother`.
+- Non-Node backends that could only align on token claims, role names, and notification payloads, or call a Node service over HTTP: `Nakshatra` (.NET; users, email/SMS/webhook notifications, Mongo/Redis/Kafka), `Pixel` and `SI` (Python/FastAPI), `Crabs` (Python; multi-channel alerts with retries), `Open-Mail` (Go).
+- No overlapping functionality: `Aero`, `Agent-Chaos-Monkey`, `Charles2ke` (profile repository), `GitDB`, `Jarvis`, `Message-Flow`, `Open-Design-Patterns`, `TIT-OS`, `TITO`.
+
 ## Testing and local run instructions
 
 This repository uses Node's built-in test runner and has no external runtime dependencies.
