@@ -456,7 +456,7 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, `examples
 Start from `examples/open-tax-break.js`. These steps are changes in the Open-Tax-Break repository; none has been made there yet.
 
 - [ ] Add `@charles2ke/platform-shared` to `server/package.json` (Node >= 22).
-- [ ] Back an account store with the existing users table (`findByEmail`, `findById`, `insert`, compare-and-swap `updatePasswordHash`) and pass `verifyLegacyHash: bcrypt.compare` so bcrypt accounts are rehashed with scrypt on their next sign-in; remove `bcryptjs` once all hashes are upgraded.
+- [ ] Back an account store with the existing users table (`findByEmail`, `findById`, `insert`, compare-and-swap `updatePasswordHash`) and pass `verifyLegacyHash: bcrypt.compare` so bcrypt accounts are rehashed with scrypt on their next sign-in; configure the dummy hash and time budget described below, and remove `bcryptjs` once all hashes are upgraded.
 - [ ] Replace `server/src/auth/jwt.ts` with `signIn`/`refresh`/`logout`, keep setting the `tax_break_token` cookie, and keep `lusca` CSRF protection on cookie-authenticated, state-changing routes. Existing `jsonwebtoken` cookies stop verifying at cut-over, so users sign in again.
 - [ ] Mount the async `requireAuthMiddleware`/`requireAdminMiddleware` in place of `requireAuth`/`requireAdmin`; handlers read `req.principal.id` instead of `req.user.userId`. Each request and refresh reloads the account, so the store must return current roles and missing accounts immediately; await direct calls to authentication, refresh, and logout. Authorize with the resolved principal, not the original token's `claims.roles` or `claims.permissions`.
 - [ ] Persist the token revocation store and profiles in the app database (the in-memory stores are single-process).
@@ -467,9 +467,11 @@ Start from `examples/legacy.js`. These steps are changes in the Legacy repositor
 
 - [ ] Add `@charles2ke/platform-shared` (Legacy's Node >= 24 already satisfies Node >= 22).
 - [ ] Keep `express-session`; mount `requireUserMiddleware`/`moderatorOnlyMiddleware` after the middleware that loads `req.user`, in place of the existing signed-in checks and `moderatorOnly`.
-- [ ] Back an account store with the SQLite users table and pass `verifyLegacyHash: (password, hash) => argon2.verify(hash, password)`. argon2id is not weaker than scrypt; migrating is optional and only removes the native `argon2` dependency.
+- [ ] Back an account store with the SQLite users table and pass `verifyLegacyHash: (password, hash) => argon2.verify(hash, password)`, with the dummy hash and time budget described below. argon2id is not weaker than scrypt; migrating is optional and only removes the native `argon2` dependency.
 - [ ] Wrap the existing nodemailer transport as the `email` channel adapter; send reset links with `sendPasswordReset()` and queue moderation results with `queueProfileDecision()` instead of the after-reply send.
 - [ ] Run `dispatchDueEmails()` on a timer (or `createNotificationWorker()`), and persist the scheduler and dead-letter store so queued emails survive restarts.
+
+For either password migration, configure `legacyDummyHash` as a valid hash for the legacy verifier and `legacyVerificationBudgetMs` above the slowest legacy verification measured under production load, including the dummy and all stored hash costs. Failed checks run both legacy and target-cost scrypt work. Reassess the budget as load or hash costs change: verifications exceeding it can still expose account existence through timing.
 
 ## Other repositories that could use shared components
 

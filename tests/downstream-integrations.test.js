@@ -13,38 +13,64 @@ const password = 'correct horse battery staple';
 // Stand-ins for bcrypt.compare / argon2.verify so tests need no native modules.
 const fakeBcryptHash = (value) => `$2b$10$fake:${value}`;
 const verifyFakeBcrypt = async (value, hash) => hash === fakeBcryptHash(value);
+const legacyOptions = { verifyLegacyHash: verifyFakeBcrypt, legacyDummyHash: fakeBcryptHash('dummy'), legacyVerificationBudgetMs: 1 };
 
 function bearer(token) {
   return { headers: { authorization: 'Bearer ' + token } };
 }
 
 test('password migration verifies legacy hashes and upgrades them to scrypt', async () => {
-  const legacy = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const legacy = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { ...legacyOptions, passwordOptions });
   assert.equal(legacy.valid, true);
   assert.match(legacy.upgradedHash, /^\$scrypt\$ln=10,/);
 
   const scrypt = await verifyAndUpgradePassword(password, legacy.upgradedHash, { passwordOptions });
   assert.deepEqual(scrypt, { valid: true, upgradedHash: undefined });
 
-  assert.deepEqual(await verifyAndUpgradePassword('wrong', fakeBcryptHash(password), { verifyLegacyHash: verifyFakeBcrypt, passwordOptions }), { valid: false });
+  assert.deepEqual(await verifyAndUpgradePassword('wrong', fakeBcryptHash(password), { ...legacyOptions, passwordOptions }), { valid: false });
   assert.deepEqual(await verifyAndUpgradePassword(password, fakeBcryptHash(password), { passwordOptions }), { valid: false });
   assert.deepEqual(await verifyAndUpgradePassword(password, undefined, { passwordOptions }), { valid: false });
 });
 
 test('password migration rejects non-string passwords consistently for all account types', async () => {
-  const hash = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const hash = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { ...legacyOptions, passwordOptions });
   for (const input of [undefined, null, 123, {}]) {
     for (const storedHash of [undefined, fakeBcryptHash(password), hash.upgradedHash]) {
-      await assert.rejects(verifyAndUpgradePassword(input, storedHash, { verifyLegacyHash: verifyFakeBcrypt, passwordOptions }), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
+      await assert.rejects(verifyAndUpgradePassword(input, storedHash, { ...legacyOptions, passwordOptions }), { code: 'AUTH_INVALID_PASSWORD', status: 400 });
     }
   }
+});
+
+test('password migration applies legacy and scrypt work to failed checks for every account type', async () => {
+  const scrypt = await verifyAndUpgradePassword(password, fakeBcryptHash(password), { ...legacyOptions, passwordOptions });
+  const hashes = [];
+  const options = {
+    ...legacyOptions,
+    passwordOptions,
+    legacyVerificationBudgetMs: 30,
+    verifyLegacyHash: async (value, hash) => {
+      hashes.push(hash);
+      return verifyFakeBcrypt(value, hash);
+    }
+  };
+  for (const hash of [fakeBcryptHash(password), undefined, scrypt.upgradedHash]) {
+    const start = performance.now();
+    assert.deepEqual(await verifyAndUpgradePassword('wrong', hash, options), { valid: false });
+    assert.ok(performance.now() - start >= 29);
+  }
+  assert.deepEqual(hashes, [fakeBcryptHash(password), legacyOptions.legacyDummyHash, legacyOptions.legacyDummyHash]);
+  await assert.rejects(verifyAndUpgradePassword('wrong', undefined, { verifyLegacyHash: verifyFakeBcrypt, passwordOptions }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS' });
+  await assert.rejects(verifyAndUpgradePassword('wrong', undefined, { ...options, legacyVerificationBudgetMs: 2_147_483_648 }), { code: 'AUTH_INVALID_PASSWORD_OPTIONS' });
+  assert.deepEqual(await verifyAndUpgradePassword('dummy', undefined, { ...legacyOptions, passwordOptions }), { valid: false });
+  assert.deepEqual(await verifyAndUpgradePassword('', fakeBcryptHash(password), options), { valid: false });
+  assert.deepEqual(await verifyAndUpgradePassword('', undefined, options), { valid: false });
 });
 
 test('open-tax-break signs in bcrypt accounts, upgrades them, and guards cookie or header tokens', async () => {
   const accountStore = new InMemoryAccountStore();
   await accountStore.insert({ id: '1', email: 'filer@example.com', role: 'user', passwordHash: fakeBcryptHash(password) });
   await accountStore.insert({ id: '2', email: 'admin@example.com', role: 'admin', passwordHash: fakeBcryptHash(password) });
-  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, ...legacyOptions, passwordOptions });
 
   const tokens = await taxBreak.signIn({ email: 'Filer@example.com', password });
   assert.match((await accountStore.findById('1')).passwordHash, /^\$scrypt\$/);
@@ -73,7 +99,7 @@ test('open-tax-break uses current account roles and rejects deleted accounts on 
   const accountStore = new InMemoryAccountStore();
   const account = { id: '2', email: 'admin@example.com', role: 'admin', passwordHash: fakeBcryptHash(password) };
   await accountStore.insert(account);
-  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, ...legacyOptions, passwordOptions });
   const tokens = await taxBreak.signIn({ email: account.email, password });
   const request = bearer(tokens.accessToken);
   assert.equal((await taxBreak.requireAdmin(request)).id, account.id);
@@ -129,7 +155,7 @@ test('open-tax-break taxpayers manage only their own profile; admins manage any'
   const accountStore = new InMemoryAccountStore();
   await accountStore.insert({ id: '1', email: 'filer@example.com', role: 'user', passwordHash: fakeBcryptHash(password) });
   await accountStore.insert({ id: '2', email: 'admin@example.com', role: 'admin', passwordHash: fakeBcryptHash(password) });
-  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, verifyLegacyHash: verifyFakeBcrypt, passwordOptions });
+  const taxBreak = createTaxBreakIntegration({ jwtSecret, accountStore, ...legacyOptions, passwordOptions });
   const user = bearer((await taxBreak.signIn({ email: 'filer@example.com', password })).accessToken);
   const admin = bearer((await taxBreak.signIn({ email: 'admin@example.com', password })).accessToken);
 
@@ -146,7 +172,7 @@ test('open-tax-break taxpayers manage only their own profile; admins manage any'
 test('legacy upgrades argon2 accounts, enforces moderator RBAC on session users, and throttles sign-in', async () => {
   const accountStore = new InMemoryAccountStore();
   await accountStore.insert({ id: '10', email: 'owner@example.com', role: 'owner', passwordHash: fakeBcryptHash(password) });
-  const legacy = createLegacyIntegration({ appBaseUrl: 'https://legacy.example', accountStore, verifyLegacyHash: verifyFakeBcrypt, passwordOptions, loginThrottle: createLoginThrottle({ maxAttempts: 2 }) });
+  const legacy = createLegacyIntegration({ appBaseUrl: 'https://legacy.example', accountStore, ...legacyOptions, passwordOptions, loginThrottle: createLoginThrottle({ maxAttempts: 2 }) });
 
   assert.deepEqual(await legacy.signIn({ email: 'owner@example.com', password }), { id: '10', roles: ['owner'] });
   assert.match((await accountStore.findById('10')).passwordHash, /^\$scrypt\$/);

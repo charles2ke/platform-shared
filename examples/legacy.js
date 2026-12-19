@@ -28,17 +28,16 @@ const LEGACY_NOTIFICATION_POLICY = createAccessPolicy({
  *   `role !== 'moderator'` checks.
  * - Per-account login throttling on top of the existing per-IP `express-rate-limit`.
  * - scrypt password hashes. Existing argon2id hashes keep working: pass
- *   `verifyLegacyHash: (password, hash) => argon2.verify(hash, password)` and each
- *   account is rehashed on its next successful sign-in, after which the native
- *   `argon2` dependency can be removed.
+ *   `verifyLegacyHash: (password, hash) => argon2.verify(hash, password)`,
+ *   a dummy argon2 hash, and a calibrated legacy verification time budget.
  * - Profile-decision emails queued with retries and a dead-letter store, where
  *   today a failed send is only logged (`afterReply()` in `src/app.js`).
  *
  * `adapters.email` wraps the app's existing nodemailer transport.
  *
- * @param {{appBaseUrl: string, accountStore?: any, verifyLegacyHash?: (password: string, hash: string) => boolean|Promise<boolean>, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, loginThrottle?: ReturnType<typeof createLoginThrottle>, adapters?: any, scheduler?: InMemoryNotificationScheduler, deadLetterStore?: InMemoryDeadLetterQueue, logger?: any}} options
+ * @param {{appBaseUrl: string, accountStore?: any, verifyLegacyHash?: (password: string, hash: string) => boolean|Promise<boolean>, legacyDummyHash?: string, legacyVerificationBudgetMs?: number, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, loginThrottle?: ReturnType<typeof createLoginThrottle>, adapters?: any, scheduler?: InMemoryNotificationScheduler, deadLetterStore?: InMemoryDeadLetterQueue, logger?: any}} options
  */
-export function createLegacyIntegration({ appBaseUrl, accountStore = new InMemoryAccountStore(), verifyLegacyHash, passwordOptions, loginThrottle = createLoginThrottle(), adapters, scheduler = new InMemoryNotificationScheduler(), deadLetterStore = new InMemoryDeadLetterQueue(), logger }) {
+export function createLegacyIntegration({ appBaseUrl, accountStore = new InMemoryAccountStore(), verifyLegacyHash, legacyDummyHash, legacyVerificationBudgetMs, passwordOptions, loginThrottle = createLoginThrottle(), adapters, scheduler = new InMemoryNotificationScheduler(), deadLetterStore = new InMemoryDeadLetterQueue(), logger }) {
   if (typeof appBaseUrl !== 'string' || !appBaseUrl) {
     throw createError('LEGACY_INVALID_CONFIG', 'appBaseUrl is required', { status: 500 });
   }
@@ -86,7 +85,7 @@ export function createLegacyIntegration({ appBaseUrl, accountStore = new InMemor
       loginThrottle.assertAllowed(throttleKey);
       loginThrottle.recordFailure(throttleKey);
       const account = await accountStore.findByEmail(email);
-      const { valid, upgradedHash } = await verifyAndUpgradePassword(password, account?.passwordHash, { verifyLegacyHash, passwordOptions });
+      const { valid, upgradedHash } = await verifyAndUpgradePassword(password, account?.passwordHash, { verifyLegacyHash, legacyDummyHash, legacyVerificationBudgetMs, passwordOptions });
       if (!valid) {
         throw createError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect', { status: 401 });
       }

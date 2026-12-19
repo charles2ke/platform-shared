@@ -49,12 +49,12 @@ function rolesOf(account) {
  * scrypt hashes, login throttling, and RBAC, and stores taxpayer contact
  * details through the canonical profile model.
  *
- * Existing bcrypt hashes keep working: pass `verifyLegacyHash: bcrypt.compare`
- * and each account is rehashed with scrypt on its next successful sign-in.
+ * Existing bcrypt hashes keep working: pass `verifyLegacyHash: bcrypt.compare`,
+ * a dummy bcrypt hash, and a calibrated legacy verification time budget.
  *
- * @param {{jwtSecret?: string, jwtKeyring?: import('../src/auth/jwt.js').JwtKeyring, accountStore?: any, verifyLegacyHash?: (password: string, hash: string) => boolean|Promise<boolean>, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, loginThrottle?: ReturnType<typeof createLoginThrottle>, profileStore?: any, revocationStore?: InMemoryTokenRevocationStore, audience?: string}} options
+ * @param {{jwtSecret?: string, jwtKeyring?: import('../src/auth/jwt.js').JwtKeyring, accountStore?: any, verifyLegacyHash?: (password: string, hash: string) => boolean|Promise<boolean>, legacyDummyHash?: string, legacyVerificationBudgetMs?: number, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, loginThrottle?: ReturnType<typeof createLoginThrottle>, profileStore?: any, revocationStore?: InMemoryTokenRevocationStore, audience?: string}} options
  */
-export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore = new InMemoryAccountStore(), verifyLegacyHash, passwordOptions, loginThrottle = createLoginThrottle(), profileStore, revocationStore = new InMemoryTokenRevocationStore(), audience = 'open-tax-break' }) {
+export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore = new InMemoryAccountStore(), verifyLegacyHash, legacyDummyHash, legacyVerificationBudgetMs, passwordOptions, loginThrottle = createLoginThrottle(), profileStore, revocationStore = new InMemoryTokenRevocationStore(), audience = 'open-tax-break' }) {
   const tokenOptions = { secret: jwtSecret, keyring: jwtKeyring, issuer: 'platform-shared', audience };
   const guard = createAuthGuard({ ...tokenOptions, revocationStore, roleRegistry: TAX_BREAK_ROLES });
   const currentAccount = async (id) => {
@@ -116,7 +116,7 @@ export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore 
       loginThrottle.assertAllowed(throttleKey);
       loginThrottle.recordFailure(throttleKey);
       const account = await accountStore.findByEmail(email);
-      const { valid, upgradedHash } = await verifyAndUpgradePassword(password, account?.passwordHash, { verifyLegacyHash, passwordOptions });
+      const { valid, upgradedHash } = await verifyAndUpgradePassword(password, account?.passwordHash, { verifyLegacyHash, legacyDummyHash, legacyVerificationBudgetMs, passwordOptions });
       if (!valid) {
         throw createError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect', { status: 401 });
       }
