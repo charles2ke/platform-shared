@@ -409,7 +409,7 @@ worker.stop();
 4. Replace in-memory stores/adapters with app-owned persistence and provider adapters by extending `AccountStore`, `ProfileStore`, `ChannelAdapter`, `NotificationScheduler`, or `TokenRevocationStore` (or supplying objects with the same methods).
 5. Keep domain-specific behavior in the app; keep shared identity/profile/notification contracts here.
 
-See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, and `examples/basa.js` for starting points. They are executable stubs covered by `tests/examples.test.js`:
+See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, `examples/basa.js`, `examples/open-tax-break.js`, and `examples/legacy.js` for starting points. They are executable stubs covered by `tests/examples.test.js` and `tests/downstream-integrations.test.js`:
 
 | Example | Shows |
 | --- | --- |
@@ -417,6 +417,9 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, and `exam
 | `workout.js` | Role-derived and inherited-role permissions, `authorize()` in service code, scheduled push nudges with exponential backoff, cancellation, and dead lettering. |
 | `travel.js` | Immediate and scheduled multi-channel reminders drained by `createNotificationWorker()`, plus pending listing, cancellation, dead-letter capture, and replay. |
 | `basa.js` | RBAC-guarded order operations, policy-enforced profile CRUD (`createAccessPolicy()`), and scheduled email/SMS order updates with pending listing and cancellation. |
+| `open-tax-break.js` | Open-Tax-Break's `user`/`admin` roles on shared JWTs read from its existing `tax_break_token` cookie or an `Authorization` header, Express middleware replacing `requireAuth`/`requireAdmin`, login throttling, server-side logout, and own-profile-only taxpayer profiles (admins manage any). |
+| `legacy.js` | Legacy's `owner`/`moderator` roles applied to `express-session` users (no JWTs), Express middleware replacing `moderatorOnly`, per-account login throttling, password-reset email, and profile-decision emails retried with backoff and dead-lettered instead of dropped. |
+| `password-migration.js` | `verifyAndUpgradePassword()`: verifies existing bcrypt/argon2 hashes with an app-supplied verifier and returns a scrypt replacement on success, so accounts migrate on their next sign-in. |
 
 ## Migration/adoption checklist
 
@@ -447,6 +450,62 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, and `exam
 - [ ] Normalize customer contact metadata with the canonical profile model.
 - [ ] Route order updates through email/SMS adapters.
 - [ ] Add commerce-specific permissions and persistent stores.
+
+### open-tax-break
+
+Start from `examples/open-tax-break.js`. These steps are changes in the Open-Tax-Break repository; none has been made there yet.
+
+- [ ] Add `@charles2ke/platform-shared` to `server/package.json` (Node >= 22).
+- [ ] Back an account store with the existing users table (`findByEmail`, `findById`, `insert`, compare-and-swap `updatePasswordHash`) and pass `verifyLegacyHash: bcrypt.compare` so bcrypt accounts are rehashed with scrypt on their next sign-in; configure the dummy hash and time budget described below, and remove `bcryptjs` once all hashes are upgraded.
+- [ ] Replace `server/src/auth/jwt.ts` with `signIn`/`refresh`/`logout`, keep setting the `tax_break_token` cookie, and keep `lusca` CSRF protection on cookie-authenticated, state-changing routes. Existing `jsonwebtoken` cookies stop verifying at cut-over, so users sign in again.
+- [ ] Mount the async `requireAuthMiddleware`/`requireAdminMiddleware` in place of `requireAuth`/`requireAdmin`; handlers read `req.principal.id` instead of `req.user.userId`. Each request and refresh reloads the account, so the store must return current roles and missing accounts immediately; await direct calls to authentication, refresh, and logout. Authorize with the resolved principal, not the original token's `claims.roles` or `claims.permissions`.
+- [ ] Persist the token revocation store and profiles in the app database (the in-memory stores are single-process).
+
+### legacy
+
+Start from `examples/legacy.js`. These steps are changes in the Legacy repository; none has been made there yet.
+
+- [ ] Add `@charles2ke/platform-shared` (Legacy's Node >= 24 already satisfies Node >= 22).
+- [ ] Keep `express-session`; mount `requireUserMiddleware`/`moderatorOnlyMiddleware` after the middleware that loads `req.user`, in place of the existing signed-in checks and `moderatorOnly`.
+- [ ] Back an account store with the SQLite users table and pass `verifyLegacyHash: (password, hash) => argon2.verify(hash, password)`, with the dummy hash and time budget described below. argon2id is not weaker than scrypt; migrating is optional and only removes the native `argon2` dependency.
+- [ ] Wrap the existing nodemailer transport as the `email` channel adapter; send reset links with `sendPasswordReset()` and queue moderation results with `queueProfileDecision()` instead of the after-reply send.
+- [ ] Run `dispatchDueEmails()` on a timer (or `createNotificationWorker()`), and persist the scheduler and dead-letter store so queued emails survive restarts.
+
+For either password migration, configure `legacyDummyHash` as a valid hash for the legacy verifier and `legacyVerificationBudgetMs` above the slowest legacy verification measured under production load, including the dummy and all stored hash costs. Failed checks run both legacy and target-cost scrypt work. Reassess the budget as load or hash costs change: verifications exceeding it can still expose account existence through timing.
+
+## Other repositories that could use shared components
+
+Survey of the other `charles2ke` repositories (December 2026), based on each repository's package manifests and source layout. No repository depends on `platform-shared` yet. Integration stubs for `Open-Tax-Break` and `Legacy` are in `examples/` (see the checklists above). The package needs a Node.js >= 22 server-side process, so browser-only apps and non-Node services cannot import it directly.
+
+### Current named consumers
+
+`travel`, `workout`, and `basa` are currently static/browser apps (HTML, client-side JavaScript, Capacitor for `workout`) with no server-side process, so the checklists above apply once they gain a Node.js backend. `social` has a Fastify API and worker (`apps/api`) whose dashboard sessions are HMAC tokens derived from a single admin token (`apps/api/src/auth.ts`); shared auth fits once it needs per-user accounts, roles, or cross-instance session revocation.
+
+### Strong candidates
+
+| Repository | Stack | Overlap today | Shared modules |
+| --- | --- | --- | --- |
+| `Open-Tax-Break` | Express 5 API in `server/` (TypeScript) | Own JWT, password, and admin-role checks via `jsonwebtoken` and `bcryptjs` (`server/src/auth/jwt.ts`, `password.ts`, `middleware.ts`), `express-rate-limit`, `express-session` | `auth` (tokens, guard, RBAC, password hashing, login throttling), `profile` |
+| `Legacy` | Express 5, ESM, Node >= 24 | `argon2` passwords and moderator role (`src/app.js`, `scripts/bootstrap-moderator.js`), `express-session`, `express-rate-limit`, `nodemailer` email (`src/mailer.js`) | `auth` (password hashing, login throttling, RBAC), `notifications` (email), `profile`, `shared` config |
+| `Open-Enterprise-Force` | Fastify 5 server in `apps/server`, ESM, Node >= 24 | Role/permission principal (`apps/server/src/platform/principal.ts`), in-app notifications (`notifications.ts`), users, MFA/OIDC/SSO modules | `notifications` (email/push channels, scheduling, retries), `auth` (RBAC, access policies), `profile`; keep SAML/OIDC/MFA in the app |
+
+### Partial candidates
+
+| Repository | Stack | Possible reuse |
+| --- | --- | --- |
+| `GraphQL` | Express 5 + Apollo Server, ESM, Node >= 20 | Has its own `src/cache`, `src/config`, `src/observability`, `src/streaming`; could use `cache`, `streaming`, `shared`, and `auth` for resolvers. |
+| `Open-Trading` | Vite/Electron app with a Node server (`scripts/server.js`, `src/server/`), MongoDB, OpenID Connect | `storage` (MongoDB), `runtime` health/metrics, `shared` resilience; price alerts could use `notifications`. |
+| `TITO-Docs` | Express 5 + Hocuspocus/WebSockets, ESM, Node >= 24 | `runtime`, `shared` config/logger/resilience; `auth` guard for document access. |
+| `Open-Baby-Model` | Express 5, SQLite, ESM, Node >= 20 | `runtime`, `shared` config/errors, `auth` throttling in place of `express-rate-limit`. |
+| `Open-Card` | Dependency-free Node HTTP server (CommonJS, Node >= 18) | `src/server.js` has its own `/health` route, per-address rate limiter, and JSON audit log; it authenticates with opaque API keys, not JWTs. Could use `runtime` health/metrics and `shared` logger/redaction/errors. |
+| `Open-Workflows` | Dependency-free Node HTTP server (CommonJS, Node >= 18.17) | Already implements its own `/healthz`, `/readyz`, `/metrics`, timeouts, and graceful shutdown in `server.js`; `runtime` and `shared` could replace them. |
+| `Night-Sky` | Static browser site plus an ESM Node >= 20 MCP server (`package.json`, `mcp/server.js`) | The stdio server reads and caches bundled astronomy data; `shared` resilience may help with external lookups, but there is no apparent auth, profile, or notification overlap. Raise Node to >= 22 for direct import; the browser site cannot import the package. |
+
+### Not a fit for direct import
+
+- Browser-only or static sites: `5-Mins`, `Advantage`, `Beat-It`, `Glue`, `Heal`, `Open-Farming`, `Open-Philanthropy`, `Open-Portfolio-Watcher`, `Open-Recorder`, `X-Big-Brother`.
+- Non-Node backends that could only align on token claims, role names, and notification payloads, or call a Node service over HTTP: `Nakshatra` (.NET; users, email/SMS/webhook notifications, Mongo/Redis/Kafka), `Pixel` and `SI` (Python/FastAPI), `Crabs` (Python; multi-channel alerts with retries), `Open-Mail` (Go).
+- No overlapping functionality: `Aero`, `Agent-Chaos-Monkey`, `Charles2ke` (profile repository), `GitDB`, `Jarvis`, `Message-Flow`, `Open-Design-Patterns`, `TIT-OS`, `TITO`.
 
 ## Testing and local run instructions
 
