@@ -81,6 +81,9 @@ test('open-tax-break uses current account roles and rejects deleted accounts on 
   const refreshed = await taxBreak.refresh(privilegedTokens.refreshToken);
   assert.deepEqual(decodeToken(refreshed.accessToken).payload.roles, ['user']);
   assert.deepEqual(decodeToken(refreshed.accessToken).payload.permissions, []);
+  assert.equal(decodeToken(refreshed.accessToken).payload.email, account.email);
+  assert.equal(decodeToken(refreshed.refreshToken).payload.email, account.email);
+  assert.equal((await taxBreak.requireUser(bearer(refreshed.accessToken))).claims.email, account.email);
   await assert.rejects(taxBreak.requireAdmin(bearer(refreshed.accessToken)), { code: 'AUTH_FORBIDDEN' });
 
   accountStore.findById = async () => undefined;

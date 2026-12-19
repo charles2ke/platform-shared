@@ -129,7 +129,7 @@ export function createTaxBreakIntegration({ jwtSecret, jwtKeyring, accountStore 
     refresh: async (refreshToken) => {
       const payload = verifyToken(refreshToken, { ...tokenOptions, expectedUse: 'refresh' });
       const account = await currentAccount(payload.sub);
-      return rotateTokenPair(refreshToken, { ...tokenOptions, revocationStore, roles: rolesOf(account), permissions: [] });
+      return rotateTokenPair(refreshToken, { ...tokenOptions, revocationStore, roles: rolesOf(account), permissions: [], claims: { email: account.email } });
     },
     // Unlike the current 7-day cookie JWT, signing out ends the session server-side.
     logout: async (request) => revokeSession((await authenticate(request)).claims, { revocationStore }),
