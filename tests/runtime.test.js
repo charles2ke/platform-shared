@@ -283,26 +283,36 @@ test('ops server maps startup, readiness, and metrics failures to 503 and 500', 
 });
 
 test('graceful shutdown exits 0 or 1 on signals and removes listeners', async () => {
-  for (const { hookMs, outcome, code } of [
-    { hookMs: 0, outcome: 'closed', code: 0 },
-    { hookMs: 100, outcome: 'timeout', code: 1 }
+  for (const { timesOut, outcome, code } of [
+    { timesOut: false, outcome: 'closed', code: 0 },
+    { timesOut: true, outcome: 'timeout', code: 1 }
   ]) {
     const processRef = new EventEmitter();
     let exit;
     const exited = new Promise((resolve) => { exit = resolve; });
     const shutdown = createGracefulShutdown({ gracePeriodMs: 20, processRef, exit });
-    // The hook's ref'd timer keeps the event loop alive past the unref'd deadline.
-    shutdown.onShutdown('slow', () => new Promise((resolve) => setTimeout(resolve, hookMs)));
+    let releaseHook;
+    shutdown.onShutdown('hook', () => timesOut ? new Promise((resolve) => { releaseHook = resolve; }) : undefined);
     shutdown.listen();
     assert.equal(processRef.listenerCount('SIGTERM'), 1);
     assert.equal(processRef.listenerCount('SIGINT'), 1);
 
-    processRef.emit('SIGTERM');
+    let watchdog;
+    // Keep the loop alive for the unref'd deadline and bound failures.
+    const deadline = new Promise((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error('shutdown did not exit')), 5_000);
+    });
+    try {
+      processRef.emit('SIGTERM');
 
-    assert.equal(await exited, code);
-    assert.equal(await shutdown.shutdown(), outcome);
-    assert.equal(processRef.listenerCount('SIGTERM'), 0);
-    assert.equal(processRef.listenerCount('SIGINT'), 0);
+      assert.equal(await Promise.race([exited, deadline]), code);
+      assert.equal(await shutdown.shutdown(), outcome);
+      assert.equal(processRef.listenerCount('SIGTERM'), 0);
+      assert.equal(processRef.listenerCount('SIGINT'), 0);
+    } finally {
+      clearTimeout(watchdog);
+      releaseHook?.();
+    }
   }
 });
 
