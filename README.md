@@ -556,8 +556,8 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 
 | Control | Where | Trigger |
 | --- | --- | --- |
-| Tests + syntax checks on Node 22/24/26 | `.github/workflows/ci.yml` | push, pull request, manual |
-| Full dependency audit (including development tools) | `.github/workflows/ci.yml` | push, pull request, manual |
+| Tests + syntax checks on Node 22/24/26 | `.github/workflows/ci.yml` | push to `main`, pull request targeting `main`, manual |
+| Full dependency audit (including development tools) | `.github/workflows/ci.yml` | push to `main`, pull request targeting `main`, manual |
 | CodeQL analysis | GitHub code scanning default setup | push, pull request, weekly |
 | Dependency version updates | `.github/dependabot.yml` | weekly |
 | Documentation site deploy | `.github/workflows/pages.yml` | push to `main` touching `docs/` |
@@ -569,7 +569,7 @@ Workflows declare least-privilege `permissions` and check out without persisting
 | Checklist item | Status | Scope and notes |
 | --- | --- | --- |
 | Dependencies current, locked, and audited | Complete | The lockfile pins the dependency tree; the current TypeScript dev dependency is the latest published version; CI audits production and development dependencies. |
-| CI build, lint, and tests on every PR | Complete / N/A | CI runs syntax checks, tests, and declaration checks on every PR. A separate linter is N/A: this dependency-free JavaScript package has no lint tool or lint configuration. |
+| CI build, lint, and tests on every PR | Partial | CI runs syntax checks, tests, and declaration checks on PRs targeting `main`; other target branches are not covered. No separate linter is configured. |
 | Core-path coverage; no failing or skipped tests | Complete | Current run: 141 passing tests, 0 skipped, and 88.97% line coverage from `npm run test:coverage`. No repository-wide coverage threshold is configured. |
 | Secrets in code/history; environment secret storage | Consumer/owner-managed | `.env` files are ignored except `.env.example`; production secrets must come from each consumer's secret store. A complete Git-history scan and hosted secret-alert review are not part of this package's CI. |
 | Authentication, authorization, input validation, dependency/code scanning | Complete for library controls | The library tests its authn/authz and validation paths; CI audits dependencies and GitHub CodeQL default setup is documented. Hosted alert state is managed in GitHub settings. |
