@@ -1,0 +1,217 @@
+import { createError, normalizeError } from '../shared/errors.js';
+import { noopLogger } from '../shared/logger.js';
+import { assertRecordStore, hashKey, iterateRecords, updateRecord } from '../shared/record-store.js';
+import { rotateTokenPair, verifyToken } from './jwt.js';
+import { InMemoryTokenRevocationStore } from './revocation.js';
+
+const GROUP = 'revocation';
+
+/**
+ * Revocation shared by every instance of an app. `isRevoked()` stays
+ * synchronous by answering from memory; revocations are written through to
+ * the store, and each instance pulls the others' every `refreshMs`.
+ *
+ * So another instance may accept a revoked access token for up to `refreshMs`,
+ * and longer while the store is down (see `lastRefreshedAt` for a readiness
+ * check). Refresh tokens have no such gap when rotated with
+ * `rotateSharedTokenPair()`.
+ *
+ * Call `refresh()` before serving traffic, then `start()`. Await `flush()`
+ * after revoking when the response must only be sent once it is durable.
+ */
+export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
+  #store;
+  #logger;
+  #refreshMs;
+  #retentionMs;
+  #overlapMs;
+  #now;
+  /** @type {Map<string, () => Promise<unknown>>} Writes not yet confirmed. */
+  #unsaved = new Map();
+  /** @type {Promise<void>|undefined} */
+  #refreshing;
+  /** @type {Promise<void>|undefined} */
+  #nextRefresh;
+  #refreshedAt = -Infinity;
+  /** @type {any} */
+  #timer;
+
+  /**
+   * @param {{store: import('../shared/record-store.js').RecordStore, refreshMs?: number, retentionSeconds?: number, clockSkewMs?: number, logger?: {warn?: Function}, now?: () => number}} options
+   *   `retentionSeconds` must be at least the longest refresh-token lifetime (default 90 days).
+   *   `clockSkewMs` is how far apart the clocks of instances may be.
+   */
+  constructor({ store, refreshMs = 5_000, retentionSeconds = 7_776_000, clockSkewMs = 60_000, logger = noopLogger, now = () => Date.now() }) {
+    super();
+    this.#store = assertRecordStore(store);
+    this.#refreshMs = refreshMs;
+    this.#retentionMs = retentionSeconds * 1000;
+    this.#overlapMs = clockSkewMs + refreshMs;
+    this.#logger = logger;
+    this.#now = now;
+  }
+
+  /** Time of the last complete refresh in epoch milliseconds, or undefined. @returns {number|undefined} */
+  get lastRefreshedAt() {
+    return Number.isFinite(this.#refreshedAt) ? this.#refreshedAt : undefined;
+  }
+
+  #save(key, write) {
+    this.#unsaved.set(key, write);
+    void this.flush().catch((error) => {
+      this.#logger.warn?.('Shared revocation write failed; it will be retried', { error: normalizeError(error) });
+    });
+  }
+
+  #options(expiresAt) {
+    return { group: GROUP, order: this.#now(), expiresAt: expiresAt ?? this.#now() + this.#retentionMs };
+  }
+
+  #tokenKey(tokenId) {
+    return `revocation:token:${hashKey(tokenId)}`;
+  }
+
+  #insertToken(payload) {
+    const expiresAt = typeof payload.exp === 'number' ? Math.max(payload.exp * 1000 + this.#overlapMs, this.#now() + this.#overlapMs) : undefined;
+    return this.#store.insert(this.#tokenKey(payload.jti), { type: 'token', id: payload.jti, exp: payload.exp }, this.#options(expiresAt));
+  }
+
+  /** @param {any} payload */
+  revokeToken(payload) {
+    const tokenId = super.revokeToken(payload);
+    this.#save(this.#tokenKey(tokenId), () => this.#insertToken(payload));
+    return tokenId;
+  }
+
+  /** @param {string} sessionId @param {{expiresAt?: number}} [options] */
+  revokeSession(sessionId, options) {
+    super.revokeSession(sessionId, options);
+    const key = `revocation:session:${hashKey(sessionId)}`;
+    // Kept for the full retention: a later rotation may outlive `expiresAt`.
+    this.#save(key, () => this.#store.insert(key, { type: 'session', id: sessionId }, this.#options()));
+    return sessionId;
+  }
+
+  /** @param {string} subject @param {{issuedBefore?: Date|string|number}} [options] */
+  revokeSubject(subject, options) {
+    const cutoff = super.revokeSubject(subject, options);
+    const key = `revocation:subject:${hashKey(subject)}`;
+    // One slot per cutoff, so a queued later cutoff is never replaced by an earlier one.
+    this.#save(`${key}:${cutoff}`, () => updateRecord(this.#store, key, (record) => (record?.value.cutoff >= cutoff
+      ? undefined
+      : { value: { type: 'subject', id: subject, cutoff }, ...this.#options() })));
+    return cutoff;
+  }
+
+  /**
+   * Atomically marks a refresh token as used across all instances. True for
+   * exactly one caller.
+   * @param {any} payload
+   * @returns {Promise<boolean>}
+   */
+  async claimToken(payload) {
+    if (typeof payload?.jti !== 'string' || payload.jti.length === 0) {
+      throw createError('AUTH_TOKEN_NOT_REVOCABLE', 'Token payload must include a jti claim to be revoked', { status: 400 });
+    }
+    return this.#insertToken(payload);
+  }
+
+  /** Waits for local revocations to be stored. Throws, and keeps them queued, when that fails. @returns {Promise<void>} */
+  async flush() {
+    const results = await Promise.allSettled([...this.#unsaved].map(async ([key, write]) => {
+      await write();
+      if (this.#unsaved.get(key) === write) {
+        this.#unsaved.delete(key);
+      }
+    }));
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) {
+      throw /** @type {PromiseRejectedResult} */ (failure).reason;
+    }
+  }
+
+  /**
+   * Pulls revocations made by other instances. Everything stored before the
+   * call is included, so a pull already under way is followed by one more.
+   * @returns {Promise<void>}
+   */
+  refresh() {
+    if (this.#refreshing === undefined) {
+      this.#refreshing = this.#pull().finally(() => { this.#refreshing = undefined; });
+      return this.#refreshing;
+    }
+    this.#nextRefresh ??= this.#refreshing.catch(() => undefined).then(() => {
+      this.#nextRefresh = undefined;
+      return this.refresh();
+    });
+    return this.#nextRefresh;
+  }
+
+  async #pull() {
+    const startedAt = this.#now();
+    for await (const { value } of iterateRecords(this.#store, { group: GROUP, minOrder: this.#refreshedAt - this.#overlapMs, limit: 1_000 })) {
+      if (value.type === 'token') {
+        super.revokeToken({ jti: value.id, exp: value.exp });
+      } else if (value.type === 'session') {
+        super.revokeSession(value.id);
+      } else {
+        super.revokeSubject(value.id, { issuedBefore: value.cutoff * 1000 });
+      }
+    }
+    this.#refreshedAt = startedAt;
+  }
+
+  /** Refreshes on an interval, retrying unsaved writes, until `stop()`. */
+  start() {
+    this.#timer ??= setInterval(() => {
+      void Promise.allSettled([this.flush(), this.refresh()]).then((results) => {
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            this.#logger.warn?.('Shared revocation sync failed', { error: normalizeError(result.reason) });
+          }
+        }
+      });
+      this.prune(new Date(this.#now()));
+    }, this.#refreshMs);
+    this.#timer.unref?.();
+  }
+
+  stop() {
+    clearInterval(this.#timer);
+    this.#timer = undefined;
+  }
+}
+
+/**
+ * `rotateTokenPair()` for apps with several instances: a refresh token can be
+ * used once across all of them, and presenting it twice triggers the same
+ * reuse handling. Resolves only after every revocation is stored.
+ *
+ * @param {string} refreshToken
+ * @param {Parameters<typeof rotateTokenPair>[1] & {revocationStore: SharedTokenRevocationStore}} options
+ * @returns {Promise<ReturnType<typeof rotateTokenPair>>}
+ */
+export async function rotateSharedTokenPair(refreshToken, options) {
+  const { revocationStore } = options;
+  if (typeof revocationStore?.claimToken !== 'function') {
+    throw createError('AUTH_INVALID_REVOCATION_STORE', 'rotateSharedTokenPair() needs a SharedTokenRevocationStore', { status: 500 });
+  }
+  const payload = verifyToken(refreshToken, { .../** @type {any} */ (options), revocationStore: undefined, expectedUse: 'refresh' });
+  await revocationStore.refresh();
+  // Only the claim says whether this token was used before. The in-memory
+  // state may already contain this very claim, pulled by a background refresh.
+  const claimed = !revocationStore.isRevoked(payload) && await revocationStore.claimToken(payload);
+  try {
+    return rotateTokenPair(refreshToken, {
+      .../** @type {any} */ (options),
+      revocationStore: {
+        isRevoked: (candidate) => !claimed || revocationStore.isRevoked({ ...candidate, jti: undefined }),
+        revokeToken: (candidate) => revocationStore.revokeToken(candidate),
+        revokeSession: (sessionId, sessionOptions) => revocationStore.revokeSession(sessionId, sessionOptions),
+        revokeSubject: (subject, subjectOptions) => revocationStore.revokeSubject(subject, subjectOptions)
+      }
+    });
+  } finally {
+    await revocationStore.flush();
+  }
+}

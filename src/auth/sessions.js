@@ -1,0 +1,112 @@
+import { createAuditor } from '../shared/audit.js';
+import { createError } from '../shared/errors.js';
+import { assertRecordStore, hashKey, iterateRecords, updateRecord } from '../shared/record-store.js';
+
+/**
+ * @typedef {{id: string, subject: string, createdAt: string, lastSeenAt: string, expiresAt: string, device: Record<string, any>, current?: boolean}} Session
+ */
+
+/**
+ * Lists a user's signed-in devices and signs out one or all of them, on top of
+ * the `sid` claim shared by a token pair.
+ *
+ * Call `track()` at sign-in and `touch()` after each refresh. Rotate with
+ * `sessionId: payload.sid`, otherwise every refresh starts a new session. The
+ * list is for people to read; `revocationStore` is what makes tokens stop
+ * working, so guards must use the same one.
+ *
+ * @param {{store: import('../shared/record-store.js').RecordStore, revocationStore: {revokeSession: Function, flush?: () => Promise<unknown>}, audit?: import('../shared/audit.js').AuditSinkLike, now?: () => number}} options
+ */
+export function createSessionService({ store, revocationStore, audit, now = () => Date.now() }) {
+  assertRecordStore(store);
+  if (typeof revocationStore?.revokeSession !== 'function') {
+    throw createError('AUTH_INVALID_REVOCATION_STORE', 'Sessions need a revocationStore with revokeSession()', { status: 500 });
+  }
+  const auditor = createAuditor(audit);
+  const keyFor = (sessionId) => `session:${hashKey(sessionId)}`;
+  const groupFor = (subject) => `session:${hashKey(subject)}`;
+
+  function assertRefreshPayload(payload) {
+    if (typeof payload?.sid !== 'string' || typeof payload.sub !== 'string' || typeof payload.exp !== 'number' || payload.token_use !== 'refresh') {
+      throw createError('AUTH_INVALID_TOKEN', 'Sessions are tracked from a verified refresh token payload', { status: 401 });
+    }
+  }
+
+  const toSession = (record) => ({ ...record.value, expiresAt: new Date(record.expiresAt).toISOString() });
+
+  // Tokens first: if deleting the entry fails, the device is signed out anyway.
+  // No expiry is passed because the entry may not know about the latest refresh.
+  async function end(record) {
+    revocationStore.revokeSession(record.value.id);
+    await revocationStore.flush?.();
+    await store.delete(record.key);
+  }
+
+  return {
+    /**
+     * @param {import('./jwt.js').TokenPayload} payload The new pair's verified refresh payload.
+     * @param {{device?: Record<string, any>}} [options] Text to show, such as a name, browser or IP.
+     * @returns {Promise<void>}
+     */
+    async track(payload, { device = {} } = {}) {
+      assertRefreshPayload(payload);
+      const at = new Date(now()).toISOString();
+      const value = { id: payload.sid, subject: payload.sub, createdAt: at, lastSeenAt: at, device };
+      if (!(await store.insert(keyFor(value.id), value, { group: groupFor(value.subject), order: now(), expiresAt: payload.exp * 1000 }))) {
+        throw createError('AUTH_SESSION_EXISTS', 'This session is already tracked', { status: 409 });
+      }
+    },
+
+    /** Records activity. False when the session is unknown or was ended. @param {import('./jwt.js').TokenPayload} payload @returns {Promise<boolean>} */
+    async touch(payload) {
+      assertRefreshPayload(payload);
+      const updated = await updateRecord(store, keyFor(payload.sid), (record) => (record?.value.subject === payload.sub
+        ? { value: { ...record.value, lastSeenAt: new Date(now()).toISOString() }, group: record.group, order: record.order, expiresAt: Math.max(record.expiresAt, payload.exp * 1000) }
+        : undefined));
+      return updated !== undefined;
+    },
+
+    /** @param {string} subject @param {{currentSessionId?: string}} [options] @returns {Promise<Session[]>} Newest first. */
+    async list(subject, { currentSessionId } = {}) {
+      const sessions = [];
+      for await (const record of iterateRecords(store, { group: groupFor(subject), descending: true })) {
+        sessions.push({ ...toSession(record), current: record.value.id === currentSessionId });
+      }
+      return sessions;
+    },
+
+    /**
+     * Signs out one device. The session must belong to `subject`, so a user
+     * cannot end someone else's session by guessing its id.
+     * @param {{subject: string, sessionId: string, actor?: string}} input `actor` defaults to the subject.
+     * @returns {Promise<void>}
+     */
+    async revoke({ subject, sessionId, actor = subject }) {
+      await auditor.run({ action: 'auth.session.revoke', actor, target: subject }, async () => {
+        const record = await store.get(keyFor(sessionId));
+        if (record?.value.subject !== subject) {
+          throw createError('AUTH_SESSION_NOT_FOUND', 'Session was not found', { status: 404 });
+        }
+        await end(record);
+      });
+    },
+
+    /**
+     * Signs out every tracked device, for example after a password change.
+     * @param {{subject: string, exceptSessionId?: string, actor?: string}} input
+     * @returns {Promise<number>} How many sessions ended.
+     */
+    async revokeAll({ subject, exceptSessionId, actor = subject }) {
+      return auditor.run({ action: 'auth.session.revoke-all', actor, target: subject }, async () => {
+        let ended = 0;
+        for await (const record of iterateRecords(store, { group: groupFor(subject) })) {
+          if (record.value.id !== exceptSessionId) {
+            await end(record);
+            ended += 1;
+          }
+        }
+        return ended;
+      }, { describe: (ended) => ({ details: { ended } }) });
+    }
+  };
+}

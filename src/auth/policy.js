@@ -57,6 +57,9 @@ export function createAccessPolicy(actions = {}, { roleRegistry, requirePrincipa
       try {
         return authorize(resolved, requirement);
       } catch (error) {
+        if (error?.code === 'AUTH_STEP_UP_REQUIRED') {
+          throw error;
+        }
         throw createError('AUTH_FORBIDDEN', `Principal is not allowed to perform ${action}`, {
           status: 403,
           details: { action, ...requirement },

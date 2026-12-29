@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import test from 'node:test';
+import {
+  authorize,
+  createIdentityLinker,
+  createJwtKeyring,
+  createOidcClient,
+  createOneTimeTokenService,
+  createOrganizationService,
+  createSessionService,
+  createSharedLoginThrottle,
+  InMemoryTokenRevocationStore,
+  issueToken,
+  issueTokenPair,
+  rotateSharedTokenPair,
+  rotateTokenPair,
+  SharedTokenRevocationStore,
+  verifyToken
+} from '../src/auth/index.js';
+import { ProfileService } from '../src/profile/index.js';
+import { InMemoryAuditSink, InMemoryRecordStore } from '../src/shared/index.js';
+
+const secret = 'account-test-secret-0123456789abcdef';
+const issuer = 'https://idp.example.com';
+const redirectUri = 'https://app.example.com/callback';
+
+function createProvider({ metadata = {} } = {}) {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const keyring = createJwtKeyring({ keys: [{ id: 'idp', privateKey }] });
+  const requests = [];
+  const provider = {
+    requests,
+    keyring,
+    challenge: '',
+    claims: {},
+    async fetchImpl(url, init) {
+      requests.push({ url, init });
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/jwks`, ...metadata });
+      }
+      if (url.endsWith('/jwks')) {
+        return Response.json(keyring.toJwks());
+      }
+      const verifier = init.body.get('code_verifier');
+      if (createHash('sha256').update(verifier).digest('base64url') !== provider.challenge) {
+        return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      }
+      return Response.json({ id_token: provider.idToken() });
+    },
+    idToken() {
+      const { iss = issuer, aud = 'client', sub = 'ext-1', ttlSeconds = 300, signer = keyring, ...claims } = provider.claims;
+      return issueToken({ subject: sub, issuer: iss, audience: aud, ttlSeconds, keyring: signer, claims: { nonce: provider.nonce, ...claims } });
+    },
+    /** Follows the authorization URL like a browser would. */
+    authorize(url) {
+      const query = new URL(url).searchParams;
+      provider.challenge = query.get('code_challenge');
+      provider.nonce = query.get('nonce');
+      return { code: 'code-1', state: query.get('state') };
+    }
+  };
+  return provider;
+}
+
+function oidcSetup(options = {}, providerOptions) {
+  const clock = { time: Date.now() };
+  const store = new InMemoryRecordStore({ now: () => clock.time });
+  const provider = createProvider(providerOptions);
+  const client = createOidcClient({ issuer, clientId: 'client', clientSecret: 's:cret', redirectUri, store, fetchImpl: provider.fetchImpl, now: () => clock.time, ...options });
+  async function signIn(claims = {}, start) {
+    provider.claims = claims;
+    const { url, state } = await client.start(start);
+    return client.finish({ params: provider.authorize(url), expectedState: state });
+  }
+  return { clock, store, provider, client, signIn };
+}
+
+test('OIDC sign-in uses PKCE and returns a verified identity', async () => {
+  const { provider, signIn } = oidcSetup();
+  const { identity, returnTo } = await signIn({ email: 'Ada@Example.com', email_verified: true, name: 'Ada' }, { returnTo: '/settings?tab=1' });
+  assert.deepEqual([identity.issuer, identity.subject, identity.email, identity.name, returnTo], [issuer, 'ext-1', 'ada@example.com', 'Ada', '/settings?tab=1']);
+  const token = provider.requests.find(({ url }) => url.endsWith('/token'));
+  assert.equal(token.init.headers.authorization, `Basic ${Buffer.from('client:s%3Acret').toString('base64')}`);
+  assert.equal(token.init.redirect, 'error');
+  assert.equal((await signIn({ email: 'a@b.c', email_verified: false })).identity.email, undefined);
+
+  const post = oidcSetup({}, { metadata: { token_endpoint_auth_methods_supported: ['client_secret_post'] } });
+  await post.signIn();
+  assert.equal(post.provider.requests.find(({ url }) => url.endsWith('/token')).init.body.get('client_secret'), 's:cret');
+});
+
+test('OIDC rejects ID tokens for another audience, issuer, sign-in or key', async () => {
+  const { signIn } = oidcSetup();
+  const other = createJwtKeyring({ keys: [{ id: 'idp', privateKey: generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey }] });
+  const symmetric = createJwtKeyring({ keys: [{ id: 'idp', secret }] });
+  for (const [claims, code] of /** @type {Array<[any, string]>} */ ([
+    [{ aud: 'other' }, 'AUTH_INVALID_AUDIENCE'],
+    [{ aud: ['client', 'other'] }, 'AUTH_INVALID_AUDIENCE'],
+    [{ aud: ['client', 'other'], azp: 'other' }, 'AUTH_INVALID_AUDIENCE'],
+    [{ iss: 'https://evil.test' }, 'AUTH_INVALID_ISSUER'],
+    [{ nonce: 'stale' }, 'AUTH_OIDC_REJECTED'],
+    [{ ttlSeconds: -120 }, 'AUTH_TOKEN_EXPIRED'],
+    [{ signer: other }, 'AUTH_INVALID_SIGNATURE'],
+    [{ signer: symmetric }, 'AUTH_UNSUPPORTED_ALGORITHM']
+  ])) {
+    await assert.rejects(signIn(claims), { code }, JSON.stringify(Object.keys(claims)));
+  }
+  await signIn({ aud: ['client', 'other'], azp: 'client' });
+});
+
+test('OIDC callbacks are bound to the browser, single use and expire', async () => {
+  const { client, provider, clock } = oidcSetup();
+  const rejected = { code: 'AUTH_OIDC_REJECTED' };
+  const { url, state } = await client.start();
+  const params = provider.authorize(url);
+  await assert.rejects(client.finish({ params, expectedState: undefined }), rejected);
+  await assert.rejects(client.finish({ params, expectedState: 'other' }), rejected);
+  await assert.rejects(client.finish({ params: {}, expectedState: undefined }), rejected);
+  await client.finish({ params: new URLSearchParams(params), expectedState: state });
+  await assert.rejects(client.finish({ params, expectedState: state }), rejected);
+
+  const attempt = async (extra) => {
+    const started = await client.start();
+    return client.finish({ params: { ...provider.authorize(started.url), ...extra }, expectedState: started.state });
+  };
+  await assert.rejects(attempt({ error: 'access_denied' }), rejected);
+  await assert.rejects(attempt({ iss: 'https://evil.test' }), rejected);
+  await attempt({ iss: issuer });
+  const late = await client.start();
+  clock.time += 600_000;
+  await assert.rejects(client.finish({ params: provider.authorize(late.url), expectedState: late.state }), rejected);
+});
+
+test('OIDC refuses unsafe configuration and redirects', async () => {
+  const { signIn } = oidcSetup();
+  for (const returnTo of ['https://evil.test', '//evil.test', '/\\evil.test', '/\t/evil.test', '/x/..//evil.test', 'javascript:alert(1)', undefined]) {
+    const result = await signIn({}, { returnTo });
+    assert.equal(new URL(result.returnTo, 'https://app.example.com').origin, 'https://app.example.com', String(returnTo));
+  }
+  await assert.rejects(oidcSetup({}, { metadata: { issuer: 'https://evil.test' } }).client.start(), { code: 'AUTH_OIDC_DISCOVERY_FAILED' });
+  await assert.rejects(oidcSetup({}, { metadata: { token_endpoint: 'http://idp.example.com/token' } }).client.start(), { code: 'INVALID_URL' });
+  await assert.rejects(oidcSetup({}, { metadata: { authorization_response_iss_parameter_supported: true } }).signIn(), { code: 'AUTH_OIDC_REJECTED' });
+  assert.throws(() => oidcSetup({ issuer: 'http://idp.example.com' }), { code: 'INVALID_URL' });
+  assert.throws(() => oidcSetup({ scopes: ['email'] }), { code: 'AUTH_INVALID_OIDC_CONFIG' });
+});
+
+test('identities map to one profile and are never matched by email', async () => {
+  const profiles = new ProfileService();
+  const linker = createIdentityLinker({ store: new InMemoryRecordStore(), profiles });
+  const google = { issuer, subject: 'g', email: 'ada@example.com', name: 'Ada', claims: {} };
+  const victim = await profiles.create({ displayName: 'Victim', contact: { email: 'ada@example.com' } });
+
+  const results = await Promise.all([1, 2, 3].map(() => linker.resolve(google)));
+  assert.equal(new Set(results.map(({ profile }) => profile.id)).size, 1);
+  assert.equal(results.filter(({ created }) => created).length, 1);
+  assert.notEqual(results[0].profile.id, victim.id);
+  assert.equal((await profiles.list()).length, 2, 'losing profiles are cleaned up');
+
+  const { id } = results[0].profile;
+  const okta = { issuer: 'https://okta.test', subject: 'g', claims: {} };
+  await linker.link({ profileId: id, identity: okta });
+  await linker.link({ profileId: id, identity: okta });
+  await assert.rejects(linker.link({ profileId: victim.id, identity: okta }), { code: 'AUTH_IDENTITY_CONFLICT' });
+  assert.equal((await linker.resolve(okta)).profile.id, id);
+  assert.equal((await linker.list(id)).length, 2);
+  assert.equal(await linker.unlink({ profileId: victim.id, ...okta }), false);
+  assert.equal(await linker.unlink({ profileId: id, ...okta }), true);
+
+  await profiles.update(id, { status: 'suspended' });
+  await assert.rejects(linker.resolve(google), { code: 'AUTH_ACCOUNT_DISABLED' });
+});
+
+test('sessions are listed per user and revoked one at a time', async () => {
+  const audit = new InMemoryAuditSink();
+  const revocationStore = new InMemoryTokenRevocationStore();
+  const sessions = createSessionService({ store: new InMemoryRecordStore(), revocationStore, audit });
+  const signIn = async (subject, name) => {
+    const pair = issueTokenPair({ subject, secret });
+    await sessions.track(verifyToken(pair.refreshToken, { secret }), { device: { name } });
+    return pair;
+  };
+  const phone = await signIn('u1', 'Phone');
+  const laptop = await signIn('u1', 'Laptop');
+  const other = await signIn('u2', 'Other');
+  const list = await sessions.list('u1', { currentSessionId: laptop.sessionId });
+  assert.deepEqual(list.map(({ device, current }) => [device.name, current]).sort(), [['Laptop', true], ['Phone', false]]);
+
+  await assert.rejects(sessions.revoke({ subject: 'u1', sessionId: other.sessionId }), { code: 'AUTH_SESSION_NOT_FOUND' });
+  const rotated = rotateTokenPair(phone.refreshToken, { secret, revocationStore, sessionId: phone.sessionId });
+  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret })), true);
+  await sessions.revoke({ subject: 'u1', sessionId: phone.sessionId });
+  assert.throws(() => verifyToken(rotated.accessToken, { secret, revocationStore }), { code: 'AUTH_TOKEN_REVOKED' });
+  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret })), false, 'an ended session is not revived');
+  verifyToken(laptop.accessToken, { secret, revocationStore });
+
+  await signIn('u1', 'Tablet');
+  assert.equal(await sessions.revokeAll({ subject: 'u1', exceptSessionId: laptop.sessionId }), 1);
+  assert.equal((await sessions.list('u1')).length, 1);
+  await assert.rejects(sessions.track(verifyToken(laptop.accessToken, { secret })), { code: 'AUTH_INVALID_TOKEN' });
+  assert.deepEqual(audit.events.map(({ action, outcome }) => [action, outcome]), [['auth.session.revoke', 'failure'], ['auth.session.revoke', 'success'], ['auth.session.revoke-all', 'success']]);
+});
+
+test('shared revocation reaches other instances and survives store failures', async () => {
+  const store = new InMemoryRecordStore();
+  const [a, b] = [new SharedTokenRevocationStore({ store }), new SharedTokenRevocationStore({ store })];
+  await b.refresh();
+  const [one, two, three] = ['u1', 'u2', 'u3'].map((subject) => issueTokenPair({ subject, secret }));
+  const payload = (token) => verifyToken(token, { secret });
+  a.revokeToken(payload(one.accessToken));
+  a.revokeSession(two.sessionId, { expiresAt: 1 });
+  a.revokeSubject('u3');
+  assert.equal(a.isRevoked(payload(one.accessToken)), true);
+  await a.flush();
+  await b.refresh();
+  for (const token of [one.accessToken, two.refreshToken, three.accessToken]) {
+    assert.equal(b.isRevoked(payload(token)), true);
+  }
+  assert.equal(b.isRevoked(payload(one.refreshToken)), false);
+
+  const { insert } = store;
+  store.insert = async () => { throw new Error('down'); };
+  a.revokeToken(payload(one.refreshToken));
+  await assert.rejects(a.flush(), /down/);
+  store.insert = insert;
+  await a.flush();
+  await b.refresh();
+  assert.equal(b.isRevoked(payload(one.refreshToken)), true);
+
+  b.start();
+  b.start();
+  b.stop();
+  assert.ok(b.lastRefreshedAt > 0);
+});
+
+test('a refresh token rotates once across instances and reuse ends every session', async () => {
+  const store = new InMemoryRecordStore();
+  const instances = Array.from({ length: 4 }, () => new SharedTokenRevocationStore({ store }));
+  const { refreshToken } = issueTokenPair({ subject: 'u1', secret });
+  const results = await Promise.allSettled(instances.map((revocationStore) => rotateSharedTokenPair(refreshToken, { secret, revocationStore })));
+  const winners = results.filter(({ status }) => status === 'fulfilled');
+  assert.equal(winners.length, 1);
+  for (const { reason } of results.filter(({ status }) => status === 'rejected')) {
+    assert.equal(reason.code, 'AUTH_REFRESH_TOKEN_REUSED');
+  }
+  await Promise.all(instances.map((instance) => instance.refresh()));
+  for (const instance of instances) {
+    assert.equal(instance.isRevoked(verifyToken(winners[0].value.accessToken, { secret })), true);
+  }
+});
+
+test('a background refresh during rotation is not mistaken for reuse', async () => {
+  const store = new InMemoryRecordStore();
+  const revocationStore = new SharedTokenRevocationStore({ store });
+  const { insert } = store;
+  store.insert = async function (...args) {
+    const inserted = await insert.apply(store, args);
+    await revocationStore.refresh();
+    return inserted;
+  };
+  const { refreshToken } = issueTokenPair({ subject: 'u1', secret });
+  const pair = await rotateSharedTokenPair(refreshToken, { secret, revocationStore });
+  await rotateSharedTokenPair(pair.refreshToken, { secret, revocationStore });
+  await assert.rejects(rotateSharedTokenPair(refreshToken, { secret, revocationStore }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
+});
+
+test('shared login throttle counts parallel attempts exactly', async () => {
+  let time = 0;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const throttles = [1, 2].map(() => createSharedLoginThrottle({ store, now, maxAttempts: 3 }));
+  const results = await Promise.allSettled(Array.from({ length: 8 }, (_, index) => throttles[index % 2].attempt('ada@example.com')));
+  assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 3);
+  assert.equal((await throttles[0].check('ada@example.com')).allowed, false);
+  assert.doesNotMatch(JSON.stringify(await store.list({ prefix: 'throttle:' })), /ada@/);
+  time = 15 * 60_000;
+  assert.equal((await throttles[0].attempt('ada@example.com')).failures, 1);
+  await throttles[1].recordSuccess('ada@example.com');
+  assert.equal((await throttles[0].check('ada@example.com')).failures, 0);
+  assert.throws(() => createSharedLoginThrottle({ store, maxAttempts: 0 }), { code: 'AUTH_INVALID_THROTTLE_CONFIG' });
+});
+
+function organizationSetup() {
+  const store = new InMemoryRecordStore();
+  const tokens = createOneTimeTokenService({ store });
+  const organizations = createOrganizationService({
+    store,
+    tokens,
+    roles: { owner: ['*'], admin: ['organization:members', 'report:read', 'report:write'], viewer: ['report:read'] }
+  });
+  const join = async (organizationId, actor, subject, role) => {
+    const { token } = await organizations.invite({ organizationId, actor, email: `${subject}@example.com`, role });
+    return organizations.acceptInvitation({ token, subject, verifiedEmail: `${subject}@Example.com` });
+  };
+  return { store, tokens, organizations, join };
+}
+
+test('organisation invitations are bound to the address and single use', async () => {
+  const { organizations } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  const invite = () => organizations.invite({ organizationId, actor: 'olga', email: 'Bob@Example.com', role: 'viewer' });
+  const { token } = await invite();
+  await assert.rejects(organizations.acceptInvitation({ token, subject: 'eve', verifiedEmail: 'eve@example.com' }), { code: 'ORGANIZATION_INVITATION_MISMATCH' });
+  await organizations.acceptInvitation({ token, subject: 'bob', verifiedEmail: 'bob@example.com' });
+  await assert.rejects(organizations.acceptInvitation({ token, subject: 'bob', verifiedEmail: 'bob@example.com' }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+  assert.deepEqual((await organizations.listFor('bob')).map(({ name, role }) => [name, role]), [['Acme', 'viewer']]);
+
+  const again = await invite();
+  await assert.rejects(organizations.acceptInvitation({ token: again.token, subject: 'bob', verifiedEmail: 'bob@example.com' }), { code: 'ORGANIZATION_ALREADY_MEMBER' });
+  assert.equal(await organizations.revokeInvitation({ organizationId, actor: 'olga', email: 'bob@example.com' }), true);
+  await assert.rejects(organizations.acceptInvitation({ token: again.token, subject: 'bob', verifiedEmail: 'bob@example.com' }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+});
+
+test('organisation members cannot grant or touch more than they hold', async () => {
+  const { organizations, join } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  await join(organizationId, 'olga', 'adam', 'admin');
+  await join(organizationId, 'adam', 'vera', 'viewer');
+  const forbidden = { code: 'AUTH_FORBIDDEN' };
+  await assert.rejects(organizations.invite({ organizationId, actor: 'adam', email: 'x@example.com', role: 'owner' }), forbidden);
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'adam', subject: 'adam', role: 'owner' }), forbidden);
+  await assert.rejects(organizations.removeMember({ organizationId, actor: 'adam', subject: 'olga' }), forbidden);
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'vera', subject: 'adam', role: 'viewer' }), forbidden);
+  await assert.rejects(organizations.delete({ organizationId, actor: 'adam' }), forbidden);
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'olga', subject: 'vera', role: 'root' }), { code: 'ORGANIZATION_INVALID_ROLE' });
+  for (const call of [organizations.get({ organizationId, actor: 'eve' }), organizations.removeMember({ organizationId, actor: 'eve', subject: 'vera' }), organizations.get({ organizationId: 'nope', actor: 'olga' })]) {
+    await assert.rejects(call, { code: 'ORGANIZATION_NOT_FOUND' });
+  }
+
+  const pending = await organizations.invite({ organizationId, actor: 'adam', email: 'late@example.com', role: 'viewer' });
+  await organizations.removeMember({ organizationId, actor: 'olga', subject: 'adam' });
+  await assert.rejects(organizations.acceptInvitation({ token: pending.token, subject: 'late', verifiedEmail: 'late@example.com' }), { code: 'ORGANIZATION_NOT_FOUND' }, 'a removed inviter cannot let people in');
+});
+
+test('an organisation always keeps an owner, even in a race', async () => {
+  const { organizations, join } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  await join(organizationId, 'olga', 'otto', 'owner');
+  const results = await Promise.allSettled(['olga', 'otto'].map((subject) => organizations.removeMember({ organizationId, actor: subject, subject })));
+  assert.deepEqual(results.map(({ reason }) => reason?.code).filter(Boolean), ['ORGANIZATION_LAST_OWNER']);
+  const [{ subject: owner }] = (await organizations.get({ organizationId, actor: results[0].status === 'fulfilled' ? 'otto' : 'olga' })).members;
+  await organizations.delete({ organizationId, actor: owner });
+  assert.deepEqual(await organizations.listFor(owner), []);
+});
+
+test('organisation principals drop global rights', async () => {
+  const { organizations, join } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  await join(organizationId, 'olga', 'vera', 'viewer');
+  const principal = { id: 'vera', roles: ['superuser'], permissions: ['*'], claims: { amr: ['mfa'] } };
+  const scoped = await organizations.principalFor({ organizationId, principal });
+  authorize(scoped, { permissions: ['report:read'], amr: 'mfa' });
+  assert.throws(() => authorize(scoped, { permissions: ['report:write'] }), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(organizations.principalFor({ organizationId, principal: { ...principal, id: 'eve' } }), { code: 'ORGANIZATION_NOT_FOUND' });
+});

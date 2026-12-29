@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, createPrivateKey, createPublicKey, KeyObject, randomUUID, sign as signAsymmetric, timingSafeEqual, verify as verifyAsymmetric } from 'node:crypto';
 import { createError } from '../shared/errors.js';
 
 const textEncoder = new TextEncoder();
@@ -11,7 +11,9 @@ const MAX_TOKEN_LENGTH = 8192;
  * @typedef {Record<string, any>} TokenClaims
  * @typedef {TokenClaims & {sub?: string, roles?: string[], permissions?: string[], iss?: string, aud?: string, iat?: number, exp?: number, nbf?: number, jti?: string, sid?: string, token_use?: string}} TokenPayload
  * @typedef {{isRevoked?: (payload: TokenPayload) => boolean, revokeToken?: (payload: TokenPayload) => string, revokeSession?: (sessionId: string, options?: {expiresAt?: number}) => unknown, revokeSubject?: (subject: string, options?: {issuedBefore?: DateInput}) => unknown}} TokenRevocationLike
- * @typedef {{id: string, secret: string}} JwtKey
+ * @typedef {string|Record<string, any>} JwtKeyInput PEM text, a `KeyObject`, or a JWK.
+ * @typedef {{id: string, secret: string} | {id: string, privateKey: JwtKeyInput, algorithm?: 'ES256'|'RS256'} | {id: string, publicKey: JwtKeyInput, algorithm?: 'ES256'|'RS256'}} JwtKey
+ *   A key with only `publicKey` verifies tokens but cannot sign them.
  * @typedef {{secret: string, keyring?: undefined} | {keyring: JwtKeyring, secret?: undefined}} SigningKeyOptions
  */
 
@@ -20,61 +22,139 @@ const MAX_TOKEN_LENGTH = 8192;
 let readKeyring;
 
 /**
- * HS256 signing keys identified by key id (`kid`). New tokens are signed with
- * the active key and carry its id in the JWT header; verification picks the
- * key named by that id, so retired keys keep verifying outstanding tokens until
- * they are removed. Secrets are held in private fields and never exposed.
+ * Signing keys identified by key id (`kid`). New tokens are signed with the
+ * active key and carry its id in the JWT header; verification picks the key
+ * named by that id, so retired keys keep verifying outstanding tokens until
+ * they are removed. Keys are held in private fields and never exposed.
+ *
+ * Keys are HS256 secrets, or ES256/RS256 key pairs. With a key pair, services
+ * that only verify tokens hold the public key and cannot mint them. Each key is
+ * bound to one algorithm; the token header never selects how a key is used.
  */
 export class JwtKeyring {
-  /** @type {Map<string, string>} */
-  #secrets = new Map();
-  /** @type {string} */
+  /** @type {Map<string, KeyMaterial>} */
+  #keys = new Map();
+  /** @type {string|undefined} */
   #activeKeyId;
 
   static {
-    readKeyring = (value) => (value !== null && typeof value === 'object' && #secrets in value
-      ? { activeKeyId: value.#activeKeyId, secrets: value.#secrets }
+    readKeyring = (value) => (value !== null && typeof value === 'object' && #keys in value
+      ? { activeKeyId: value.#activeKeyId, keys: value.#keys }
       : undefined);
   }
 
   /**
-   * @param {{keys: JwtKey[], activeKeyId?: string}} options `activeKeyId` defaults to the first key.
+   * @param {{keys: JwtKey[], activeKeyId?: string}} options `activeKeyId` defaults to the first key that can sign.
    */
   constructor(options) {
     const { keys, activeKeyId } = options ?? {};
     if (!Array.isArray(keys) || keys.length === 0) {
-      throw keyringError('A JWT keyring needs at least one { id, secret } key');
+      throw keyringError('A JWT keyring needs at least one { id, secret } or { id, privateKey } key');
     }
     for (const key of keys) {
       const id = key?.id;
       if (typeof id !== 'string' || id.length === 0) {
         throw keyringError('Every JWT keyring key needs a non-empty string id');
       }
-      if (this.#secrets.has(id)) {
+      if (this.#keys.has(id)) {
         throw keyringError(`JWT keyring key id "${id}" is duplicated`);
       }
-      if (typeof key.secret !== 'string' || key.secret.length < 32) {
-        throw keyringError(`JWT keyring key "${id}" needs a secret of at least 32 characters`);
-      }
-      this.#secrets.set(id, key.secret);
+      this.#keys.set(id, toKeyMaterial(key));
     }
 
-    const active = activeKeyId ?? keys[0].id;
-    if (!this.#secrets.has(active)) {
-      throw keyringError('activeKeyId must match a JWT keyring key id');
+    const active = activeKeyId ?? keys.find((key) => canSign(this.#keys.get(key.id)))?.id;
+    if (activeKeyId !== undefined && !canSign(this.#keys.get(activeKeyId))) {
+      throw keyringError('activeKeyId must match a JWT keyring key id that can sign');
     }
     this.#activeKeyId = active;
   }
 
-  /** Key id stamped as `kid` on newly issued tokens. @returns {string} */
+  /**
+   * Key id stamped as `kid` on newly issued tokens. Throws
+   * `AUTH_NO_SIGNING_KEY` when the keyring only holds public keys.
+   * @returns {string}
+   */
   get activeKeyId() {
+    if (this.#activeKeyId === undefined) {
+      throw createError('AUTH_NO_SIGNING_KEY', 'This keyring only holds public keys and cannot sign tokens', { status: 500 });
+    }
     return this.#activeKeyId;
   }
 
   /** Key ids accepted during verification, in configuration order. @returns {string[]} */
   get keyIds() {
-    return [...this.#secrets.keys()];
+    return [...this.#keys.keys()];
   }
+
+  /**
+   * Public keys as a JSON Web Key Set, for publishing to verifiers. HS256
+   * secrets and private key members are never included.
+   * @returns {{keys: Array<Record<string, any>>}}
+   */
+  toJwks() {
+    const keys = [];
+    for (const [kid, { alg, publicKey }] of this.#keys) {
+      if (publicKey) {
+        keys.push({ ...publicKey.export({ format: 'jwk' }), kid, alg, use: 'sig' });
+      }
+    }
+    return { keys };
+  }
+}
+
+/**
+ * @typedef {{alg: string, secret?: string, privateKey?: any, publicKey?: any}} KeyMaterial
+ */
+
+const canSign = (material) => material?.secret !== undefined || material?.privateKey !== undefined;
+
+/** @returns {KeyMaterial} */
+function toKeyMaterial(key) {
+  const { id, secret, privateKey, publicKey, algorithm } = key;
+  if ([secret, privateKey, publicKey].filter((value) => value !== undefined).length !== 1) {
+    throw keyringError(`JWT keyring key "${id}" needs exactly one of secret, privateKey or publicKey`);
+  }
+  if (secret !== undefined) {
+    if (typeof secret !== 'string' || secret.length < 32) {
+      throw keyringError(`JWT keyring key "${id}" needs a secret of at least 32 characters`);
+    }
+    // A public PEM used as an HMAC secret would let anyone sign tokens.
+    if (secret.includes('-----BEGIN PUBLIC KEY-----') || (algorithm !== undefined && algorithm !== 'HS256')) {
+      throw keyringError(`JWT keyring key "${id}" must pass key pairs as privateKey or publicKey, not secret`);
+    }
+    return { alg: 'HS256', secret };
+  }
+
+  let privateObject;
+  let publicObject;
+  try {
+    privateObject = privateKey === undefined ? undefined : toKeyObject(privateKey, createPrivateKey);
+    publicObject = privateObject === undefined ? toKeyObject(publicKey, createPublicKey) : createPublicKey(privateObject);
+  } catch (cause) {
+    throw createError('AUTH_INVALID_KEYRING', `JWT keyring key "${id}" could not be parsed`, { status: 500, cause });
+  }
+  if ((privateObject && privateObject.type !== 'private') || publicObject.type !== 'public') {
+    throw keyringError(`JWT keyring key "${id}" has the wrong key type`);
+  }
+
+  const { namedCurve, modulusLength = 0 } = publicObject.asymmetricKeyDetails ?? {};
+  let alg;
+  if (publicObject.asymmetricKeyType === 'ec' && namedCurve === 'prime256v1') {
+    alg = 'ES256';
+  } else if (publicObject.asymmetricKeyType === 'rsa' && modulusLength >= 2048) {
+    alg = 'RS256';
+  }
+  if (alg === undefined || (algorithm !== undefined && algorithm !== alg)) {
+    throw keyringError(`JWT keyring key "${id}" must be a P-256 key (ES256) or an RSA key of at least 2048 bits (RS256)`);
+  }
+  return { alg, privateKey: privateObject, publicKey: publicObject };
+}
+
+function toKeyObject(input, create) {
+  if (input instanceof KeyObject) {
+    return input;
+  }
+  return typeof input === 'string' ? create(input) : create({ key: input, format: 'jwk' });
 }
 
 /**
@@ -109,22 +189,33 @@ function resolveKeyring({ secret, keyring }) {
 }
 
 /**
- * Picks the keyring secrets that may have signed a token. A `kid` must name a
- * known key; tokens without one (signed with a plain secret before the keyring
- * was adopted) are checked against every key.
+ * Picks the keys that may have signed a token. A `kid` must name a known key;
+ * tokens without one (signed with a plain secret before the keyring was
+ * adopted) are checked against every key of the header's algorithm.
  */
-function secretsForHeader(secrets, header) {
+function keysForHeader(keys, header) {
+  const supported = new Set([...keys.values()].map((key) => key.alg));
+  if (!supported.has(header?.alg)) {
+    throw unsupportedAlgorithm([...supported]);
+  }
   if (header.kid === undefined) {
-    return [...secrets.values()];
+    return [...keys.values()].filter((key) => key.alg === header.alg);
   }
   if (typeof header.kid !== 'string') {
     throw createError('AUTH_INVALID_TOKEN', 'Token key id must be a string', { status: 401 });
   }
-  const secret = secrets.get(header.kid);
-  if (secret === undefined) {
+  const key = keys.get(header.kid);
+  if (key === undefined) {
     throw createError('AUTH_UNKNOWN_KEY_ID', 'Token signing key is not recognized', { status: 401 });
   }
-  return [secret];
+  if (key.alg !== header.alg) {
+    throw unsupportedAlgorithm([key.alg]);
+  }
+  return [key];
+}
+
+function unsupportedAlgorithm(supported) {
+  return createError('AUTH_UNSUPPORTED_ALGORITHM', `Only ${supported.join('/')} JWTs are supported`, { status: 401 });
 }
 
 function base64UrlEncode(value) {
@@ -140,12 +231,24 @@ function base64UrlJson(value) {
   }
 }
 
-function sign(input, secret) {
-  return createHmac('sha256', secret).update(input).digest('base64url');
+// JWS uses raw r||s ECDSA signatures instead of Node's default DER encoding.
+const asymmetricKey = (key) => ({ key, dsaEncoding: /** @type {'ieee-p1363'} */ ('ieee-p1363') });
+
+function sign(input, { secret, privateKey }) {
+  return privateKey === undefined
+    ? createHmac('sha256', secret).update(input).digest('base64url')
+    : signAsymmetric('sha256', Buffer.from(input), asymmetricKey(privateKey)).toString('base64url');
 }
 
-function signatureMatches(signingInput, secret, providedBytes) {
-  const expectedBytes = textEncoder.encode(sign(signingInput, secret));
+function signatureMatches(signingInput, key, providedSignature) {
+  if (key.publicKey !== undefined) {
+    const signature = Buffer.from(providedSignature, 'base64url');
+    // Reject non-canonical encodings so a token has exactly one valid form.
+    return signature.toString('base64url') === providedSignature
+      && verifyAsymmetric('sha256', Buffer.from(signingInput), asymmetricKey(key.publicKey), signature);
+  }
+  const providedBytes = textEncoder.encode(providedSignature);
+  const expectedBytes = textEncoder.encode(sign(signingInput, key));
   return expectedBytes.length === providedBytes.length && timingSafeEqual(expectedBytes, providedBytes);
 }
 
@@ -195,13 +298,12 @@ export function issueToken({ subject, roles = [], permissions = [], claims = {},
     token_use: tokenUse
   }).filter(([, value]) => value !== undefined));
 
-  const encodedHeader = base64UrlEncode(ring === undefined
-    ? { alg: 'HS256', typ: 'JWT' }
-    : { alg: 'HS256', typ: 'JWT', kid: ring.activeKeyId });
+  const kid = ring === undefined ? undefined : keyring.activeKeyId;
+  const signingKey = ring === undefined ? { alg: 'HS256', secret } : ring.keys.get(kid);
+  const encodedHeader = base64UrlEncode({ alg: signingKey.alg, typ: 'JWT', ...(kid === undefined ? {} : { kid }) });
   const encodedPayload = base64UrlEncode(payload);
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const signingSecret = ring === undefined ? secret : ring.secrets.get(ring.activeKeyId);
-  return `${signingInput}.${sign(signingInput, signingSecret)}`;
+  return `${signingInput}.${sign(signingInput, signingKey)}`;
 }
 
 /**
@@ -223,14 +325,10 @@ export function verifyToken(token, { secret, keyring, issuer, audience, now = ne
 
   const [encodedHeader, encodedPayload, providedSignature] = parts;
   const header = base64UrlJson(encodedHeader);
-  if (header?.alg !== 'HS256') {
-    throw createError('AUTH_UNSUPPORTED_ALGORITHM', 'Only HS256 JWTs are supported', { status: 401 });
-  }
+  const candidates = keysForHeader(ring?.keys ?? new Map([[undefined, { alg: 'HS256', secret }]]), ring === undefined ? { alg: header?.alg } : header);
 
   const signingInput = `${encodedHeader}.${encodedPayload}`;
-  const providedBytes = textEncoder.encode(providedSignature);
-  const candidates = ring === undefined ? [secret] : secretsForHeader(ring.secrets, header);
-  if (!candidates.some((candidate) => signatureMatches(signingInput, candidate, providedBytes))) {
+  if (!candidates.some((candidate) => signatureMatches(signingInput, candidate, providedSignature))) {
     throw createError('AUTH_INVALID_SIGNATURE', 'Token signature is invalid', { status: 401 });
   }
 
@@ -360,6 +458,10 @@ export function refreshAccessToken(refreshToken, options = {}) {
  * `revokeSubjectOnReuse` is false), the optional `onReuseDetected` hook runs,
  * and an `AUTH_REFRESH_TOKEN_REUSED` error is thrown.
  *
+ * How the user authenticated (`amr`, `acr`, `auth_time`) carries over unless
+ * `claims` is supplied, so rotating keeps an MFA session but never makes the
+ * login look more recent than it was.
+ *
  * With a `keyring`, the new pair is signed with the active key, so rotation
  * moves sessions off retired keys.
  */
@@ -394,7 +496,7 @@ export function rotateTokenPair(refreshToken, options = {}) {
     subject: payload.sub,
     roles: roles ?? payload.roles ?? [],
     permissions: permissions ?? payload.permissions ?? [],
-    claims: claims ?? {},
+    claims: claims ?? authenticationClaimsOf(payload),
     secret: options.secret,
     keyring: options.keyring,
     issuer: options.issuer,
@@ -441,7 +543,7 @@ function issueAccessTokenFromRefreshPayload(payload, options) {
     subject: payload.sub,
     roles: payload.roles ?? [],
     permissions: payload.permissions ?? [],
-    claims: typeof payload.sid === 'string' ? { sid: payload.sid } : {},
+    claims: { ...authenticationClaimsOf(payload), ...(typeof payload.sid === 'string' ? { sid: payload.sid } : {}) },
     secret: options.secret,
     keyring: options.keyring,
     issuer: options.issuer,
@@ -450,4 +552,9 @@ function issueAccessTokenFromRefreshPayload(payload, options) {
     now: options.now,
     tokenUse: 'access'
   });
+}
+
+/** Claims describing how the user signed in, preserved across refreshes. */
+function authenticationClaimsOf({ amr, acr, auth_time }) {
+  return Object.fromEntries(Object.entries({ amr, acr, auth_time }).filter(([, value]) => value !== undefined));
 }
