@@ -6,9 +6,10 @@ import { validateNotification } from './service.js';
 import { renderTemplate } from './template.js';
 
 const GROUP = 'digest';
+const TOMBSTONE_MS = 86_400_000;
 
 /**
- * @typedef {{id?: string, subject?: string, body: string, data?: any, addedAt: string}} DigestItem
+ * @typedef {{id?: string, subject?: string, body: string, html?: string, data?: any, addedAt: string}} DigestItem
  * @typedef {{recipientId: string, category?: string, items: DigestItem[], total: number, base: import('./mock-adapter.js').NotificationMessage}} DigestContext
  */
 
@@ -18,7 +19,7 @@ const GROUP = 'digest';
  *
  * `flush()` hands the digest to `service.schedule()`, so access policy, quiet
  * hours, preferences, fallback, retries and dead-lettering all apply to it.
- * Digests are only removed after that succeeded. When the service has
+ * Digests are only cleared after that succeeded. When the service has
  * idempotency configured, a crash in between cannot schedule one twice.
  *
  * @param {{store: import('../shared/record-store.js').RecordStore, service: import('./service.js').NotificationService, windowSeconds?: number, maxItems?: number, render?: (context: DigestContext) => Partial<import('./mock-adapter.js').NotificationMessage>, leaseMs?: number, logger?: {warn?: Function}, now?: () => number}} options
@@ -46,12 +47,13 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
       service.policy?.enforce('notification.schedule', principal);
       const { channels, strategy } = validateNotification(notification);
       const recipientId = requireRecipientId(notification);
-      const { id, subject, body, variables, data, ...base } = notification;
+      const { id, subject, body, html, variables, data, ...base } = notification;
       const time = now();
       const item = {
         id,
         subject: subject ? renderTemplate(subject, variables) : undefined,
         body: renderTemplate(body ?? '', variables),
+        html,
         data,
         addedAt: new Date(time).toISOString()
       };
@@ -93,7 +95,8 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
         try {
           const content = render({ recipientId: base.to.userId, category: base.category, items, total, base });
           await scheduleOnce({ ...base, ...content, id: digestId }, at, digestId, principal);
-          await store.delete(key, { version: version + 1 });
+          // Kept outside the group for a while, so a late add() cannot reopen it.
+          await store.replace(key, { sealed: true }, { version: version + 1, expiresAt: Math.max(time, now()) + TOMBSTONE_MS });
           flushed += 1;
         } catch (error) {
           const normalized = normalizeError(error, 'NOTIFICATION_DIGEST_FAILED');
@@ -117,11 +120,11 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
   }
 }
 
-/** Default content. Item text is passed as a variable so it is never treated as a template. */
+/** Default content; a combined digest is text only. Item text is passed as a variable so it is never treated as a template. */
 function renderDigest({ items, total }) {
   if (total === 1) {
-    const [{ subject, body, data }] = items;
-    return { subject: subject && '{{ subject }}', body: '{{ body }}', variables: { subject, body }, data };
+    const [{ subject, body, html, data }] = items;
+    return { subject: subject && '{{ subject }}', body: '{{ body }}', html, variables: { subject, body }, data };
   }
   const lines = items.map(({ subject, body }) => `- ${[subject, body].filter(Boolean).join(': ')}`);
   if (total > items.length) {

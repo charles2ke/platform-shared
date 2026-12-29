@@ -3,11 +3,13 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import {
   authorize,
+  createAccessPolicy,
   createIdentityLinker,
   createJwtKeyring,
   createOidcClient,
   createOneTimeTokenService,
   createOrganizationService,
+  createRoleRegistry,
   createSessionService,
   createSharedLoginThrottle,
   InMemoryTokenRevocationStore,
@@ -350,6 +352,11 @@ test('organisation principals drop global rights', async () => {
   const principal = { id: 'vera', roles: ['superuser'], permissions: ['*'], claims: { amr: ['mfa'] } };
   const scoped = await organizations.principalFor({ organizationId, principal });
   authorize(scoped, { permissions: ['report:read'], amr: 'mfa' });
+  const globalPolicy = createAccessPolicy({ wipe: { permissions: ['wipe'] }, admin: { roles: ['viewer'] } }, { roleRegistry: createRoleRegistry({ viewer: ['*'] }) });
+  for (const action of globalPolicy.actions()) {
+    assert.throws(() => globalPolicy.enforce(action, scoped), { code: 'AUTH_FORBIDDEN' }, 'a global role with the same name does not apply');
+  }
+  authorize(scoped, { roles: ['org:viewer'] });
   assert.throws(() => authorize(scoped, { permissions: ['report:write'] }), { code: 'AUTH_FORBIDDEN' });
   await assert.rejects(organizations.principalFor({ organizationId, principal: { ...principal, id: 'eve' } }), { code: 'ORGANIZATION_NOT_FOUND' });
 });

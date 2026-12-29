@@ -2,33 +2,54 @@
 // generated declarations via the package's own `exports` map. Never executed.
 import {
   createAccessPolicy,
+  createAuthenticationClaims,
   createAuthGuard,
+  createIdentityLinker,
+  createJwksHandler,
   createJwtKeyring,
   createLoginThrottle,
+  createOidcClient,
+  createOneTimeTokenService,
+  createOrganizationService,
+  createPasskeyService,
+  createRemoteJwks,
   createRoleRegistry,
+  createSessionService,
+  createSharedLoginThrottle,
+  createTotpService,
   hashPassword,
   InMemoryTokenRevocationStore,
   issueTokenPair,
   JwtKeyring,
+  ONE_TIME_TOKEN_PURPOSE,
   needsRehash,
   revokeSession,
+  rotateSharedTokenPair,
   rotateTokenPair,
+  SharedTokenRevocationStore,
   verifyPassword,
   verifyToken,
   type PasswordHashOptions
 } from '@charles2ke/platform-shared/auth';
+import { createFcmPushAdapter, createNotificationWorker, createResendEmailAdapter } from '@charles2ke/platform-shared/adapters';
 import { CachedProfileStore, createRedisCache } from '@charles2ke/platform-shared/cache';
 import {
   CHANNELS,
+  createInbox,
+  createNotificationDigest,
+  createNotificationIdempotency,
+  createNotificationPreferences,
+  InboxChannelAdapter,
   InMemoryNotificationScheduler,
   MockChannelAdapter,
   NotificationService,
+  RecordNotificationScheduler,
   isWithinQuietHours,
   quietHoursFromProfile
 } from '@charles2ke/platform-shared/notifications';
 import { InMemoryProfileStore, ProfileService } from '@charles2ke/platform-shared/profile';
-import { MongoAccountStore, MongoProfileStore } from '@charles2ke/platform-shared/storage';
-import { PlatformError } from '@charles2ke/platform-shared/shared';
+import { MongoAccountStore, MongoProfileStore, MongoRecordStore } from '@charles2ke/platform-shared/storage';
+import { AuditSink, PlatformError, type AuditEvent, type RecordStore } from '@charles2ke/platform-shared/shared';
 import * as platform from '@charles2ke/platform-shared';
 
 declare const secret: string;
@@ -104,6 +125,48 @@ export async function smoke(): Promise<void> {
   const deferred: boolean | undefined = result.deferred;
   await notifications.schedule({ id: 'n-2', channels: 'email', body: 'Later' }, '2026-06-01T03:00:00Z');
   isWithinQuietHours(new Date(), { start: '22:00', end: '07:00', timezone: 'UTC' });
+
+  // Opt-in modules on one record store
+  class ConsoleAudit extends AuditSink {
+    record(event: AuditEvent): void { void event.action; }
+  }
+  const audit = new ConsoleAudit();
+  const store: RecordStore = new MongoRecordStore({ collection, encryptionKey: secret });
+  const shared = new SharedTokenRevocationStore({ store });
+  const signing = createJwtKeyring({ keys: [{ id: 'es', privateKey: 'pem', algorithm: 'ES256' }, { id: 'peer', publicKey: { kty: 'EC' } }] });
+  // @ts-expect-error only ES256 and RS256 are supported
+  createJwtKeyring({ keys: [{ id: 'es', privateKey: 'pem', algorithm: 'none' }] });
+  const jwksStatus: number = createJwksHandler(signing)().status;
+  const remote: JwtKeyring = await createRemoteJwks({ url: 'https://id.example.com/jwks' }).keyringFor('token');
+  const claims = createAuthenticationClaims({ methods: ['pwd', 'otp'] });
+  const { refreshToken } = issueTokenPair({ subject: 'user-1', keyring: signing, claims });
+  await rotateSharedTokenPair(refreshToken, { keyring: signing, revocationStore: shared });
+  createAuthGuard({ keyring: remote, revocationStore: shared, audit })({ headers: {} }, { amr: ['mfa'], maxAuthAgeSeconds: 300 });
+  await createSharedLoginThrottle({ store }).attempt('account:a');
+  const oneTimeTokens = createOneTimeTokenService({ store, audit });
+  await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: 'user-1' });
+  const { recoveryCodes } = await createTotpService({ store, encryptionKey: secret, issuer: 'App' }).confirmEnrolment({ subject: 'user-1', code: '123456' });
+  const passkeys = createPasskeyService({ store, rpId: 'example.com', rpName: 'App', origins: ['https://example.com'] });
+  const userVerified: boolean = (await passkeys.finishAuthentication({ credential: {} })).userVerified;
+  const oidc = createOidcClient({ issuer: 'https://accounts.google.com', clientId: 'id', redirectUri: 'https://example.com/callback', store });
+  const { identity } = await oidc.finish({ params: new URLSearchParams(), expectedState: undefined });
+  await createIdentityLinker({ store, profiles }).resolve(identity);
+  await createSessionService({ store, revocationStore: shared }).list('user-1');
+  const organizations = createOrganizationService({ store, tokens: oneTimeTokens, roles: { owner: ['*'], member: ['doc:read'] } });
+  await organizations.create({ name: 'Acme', owner: 'user-1' });
+
+  const inbox = createInbox({ store });
+  const service = new NotificationService({
+    adapters: { inbox: new InboxChannelAdapter({ inbox }), email: createResendEmailAdapter({ apiKey: secret, from: 'a@example.com' }), push: createFcmPushAdapter({ projectId: 'p', getAccessToken: () => 'token' }) },
+    scheduler: new RecordNotificationScheduler({ store }),
+    idempotency: createNotificationIdempotency({ store }),
+    preferences: createNotificationPreferences({ store }),
+    essentialCategories: ['security'],
+    audit
+  });
+  const replayed: boolean | undefined = (await service.send({ channel: CHANNELS.INBOX, to: { userId: 'user-1' }, body: 'Hi' }, { idempotencyKey: 'k' })).replayed;
+  createNotificationWorker(service, { digest: createNotificationDigest({ store, service }) });
+  void [jwksStatus, recoveryCodes, userVerified, replayed];
 
   // Shared and root namespace
   const error: PlatformError = new PlatformError({ code: 'X', message: 'x' });

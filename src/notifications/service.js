@@ -17,7 +17,7 @@ const SUPPORTED_STRATEGIES = new Set(Object.values(DELIVERY_STRATEGY));
  * @typedef {import('./mock-adapter.js').ChannelDelivery} ServiceChannelDelivery
  * @typedef {{notification: ServiceNotificationMessage, scheduledFor: string, attempts?: number, scheduledAt?: number, leaseId?: string}} ScheduledNotification
  * @typedef {{notificationId?: string, status: string, strategy?: string, deliveries?: ServiceChannelDelivery[], scheduledFor?: string, notification?: ServiceNotificationMessage, deferred?: boolean, suppressedChannels?: string[], replayed?: boolean}} DeliveryResult
- * @typedef {{enqueue?: (notification: ServiceNotificationMessage, scheduledFor: Date, attempts?: number) => Promise<any>, dequeueDue?: (now: Date) => Promise<any>, requeue?: (notification: ServiceNotificationMessage, scheduledFor: Date, attempts: number) => Promise<any>, cancel?: (notificationId: string) => Promise<any>, countPending?: (now?: Date) => Promise<any>, list?: () => Promise<any>, acknowledge?: (leaseId: string) => Promise<any>}} NotificationSchedulerLike
+ * @typedef {{enqueue?: (notification: ServiceNotificationMessage, scheduledFor: Date, attempts?: number) => Promise<any>, dequeueDue?: (now: Date) => Promise<any>, requeue?: (notification: ServiceNotificationMessage, scheduledFor: Date, attempts: number, leaseId?: string) => Promise<any>, cancel?: (notificationId: string) => Promise<any>, countPending?: (now?: Date) => Promise<any>, list?: () => Promise<any>, acknowledge?: (leaseId: string) => Promise<any>}} NotificationSchedulerLike
  * @typedef {{add: (record: object) => Promise<any>}} DeadLetterStoreLike
  */
 
@@ -451,8 +451,9 @@ export class NotificationService {
     }
 
     if (typeof this.scheduler.requeue === 'function') {
-      await this.scheduler.requeue(retryEntry.notification, new Date(retryEntry.scheduledFor), retryEntry.attempts);
-      return retryEntry;
+      const requeued = await this.scheduler.requeue(retryEntry.notification, new Date(retryEntry.scheduledFor), retryEntry.attempts, entry.leaseId);
+      // Cancelled during this attempt: neither retried nor dead-lettered.
+      return entry.leaseId !== undefined && requeued === false ? null : retryEntry;
     }
 
     this.logger.warn('Scheduled notification retry skipped because injected scheduler does not implement requeue()', {

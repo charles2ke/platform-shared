@@ -90,8 +90,9 @@
     <div class="badges">
       <span class="badge">Zero runtime dependencies</span>
       <span class="badge">Node.js &ge; 22 (ESM)</span>
-      <span class="badge">HS256 JWT + key &amp; refresh rotation</span>
+      <span class="badge">HS256/ES256/RS256 JWT + rotation</span>
       <span class="badge">scrypt password hashing</span>
+      <span class="badge">Passkeys, TOTP, OIDC</span>
       <span class="badge">RBAC policies</span>
       <span class="badge">CodeQL + Dependabot</span>
       <span class="badge">MIT licensed</span>
@@ -100,6 +101,7 @@
       <a href="#why">Why</a>
       <a href="#install">Install</a>
       <a href="#auth">Auth</a>
+      <a href="#sign-in">Passkeys &amp; MFA</a>
       <a href="#profile">Profiles</a>
       <a href="#notifications">Notifications</a>
       <a href="#adapters">Adapters</a>
@@ -142,7 +144,7 @@
 
 <section id="install">
   <h2>Install and run</h2>
-<pre><code>npm install github:charles2ke/platform-shared
+<pre><code>npm install github:charles2ke/platform-shared#v0.3.0   # once the version is tagged
 
 npm test          # Node built-in test runner
 npm run build     # syntax check across src, tests, examples, scripts
@@ -297,6 +299,58 @@ const profiles = new ProfileService({ store, policy });
 await profiles.update(id, { timezone: 'Africa/Nairobi' }, { principal });</code></pre>
 </section>
 
+<section id="sign-in">
+  <h2>Passkeys, MFA, OIDC, sessions, and organisations</h2>
+  <p>Opt-in modules that share one <code>RecordStore</code>: in memory for tests, <code>MongoRecordStore</code> across instances.</p>
+  <div class="grid">
+    <div class="card">
+      <h3>Passkeys</h3>
+      <p><code>createPasskeyService()</code> registers passkeys and signs users in, with origin, challenge, signature and counter checks.</p>
+    </div>
+    <div class="card">
+      <h3>TOTP and step-up</h3>
+      <p><code>createTotpService()</code> adds authenticator apps and recovery codes. Guards require them with <code>{ amr: [&#39;mfa&#39;], maxAuthAgeSeconds: 300 }</code>.</p>
+    </div>
+    <div class="card">
+      <h3>OIDC login</h3>
+      <p><code>createOidcClient()</code> runs the code flow with PKCE, and <code>createIdentityLinker()</code> maps the identity to a profile, never by email alone.</p>
+    </div>
+    <div class="card">
+      <h3>Verification and reset</h3>
+      <p><code>createOneTimeTokenService()</code> issues single-use, expiring tokens that are stored only as hashes.</p>
+    </div>
+    <div class="card">
+      <h3>Public-key tokens</h3>
+      <p>ES256/RS256 keyrings with <code>createJwksHandler()</code> and <code>createRemoteJwks()</code> let other services verify without the secret.</p>
+    </div>
+    <div class="card">
+      <h3>Sessions</h3>
+      <p><code>createSessionService()</code> lists devices and ends one or all. <code>SharedTokenRevocationStore</code> shares that across instances.</p>
+    </div>
+    <div class="card">
+      <h3>Organisations</h3>
+      <p><code>createOrganizationService()</code> adds roles per organisation and email-bound invitations.</p>
+    </div>
+    <div class="card">
+      <h3>Audit trail</h3>
+      <p>One <code>AuditSink</code> receives who did what, and the outcome, from auth, profiles and notifications.</p>
+    </div>
+  </div>
+<pre><code>const store = new MongoRecordStore({ collection, encryptionKey });
+const passkeys = createPasskeyService({
+  store, rpId: 'example.com', rpName: 'Social', origins: ['https://app.example.com']
+});
+
+const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential });
+const tokens = issueTokenPair({
+  subject, keyring, claims: createAuthenticationClaims({ methods, mfa })
+});
+
+// Sensitive actions: two factors, used in the last five minutes.
+guard(request, { amr: ['mfa'], maxAuthAgeSeconds: 300 });</code></pre>
+  <p>Threat notes for each module are in <a href="https://github.com/charles2ke/platform-shared/blob/main/SECURITY.md">SECURITY.md</a>, and a full setup is in <code>examples/secure-accounts.js</code>.</p>
+</section>
+
 <section id="profile">
   <h2>Profiles: one canonical model</h2>
   <p>
@@ -340,7 +394,7 @@ const next = await profiles.search({ query: 'charles', limit: 20, cursor: page.n
   <div class="grid">
     <div class="card">
       <h3>Delivery</h3>
-      <p>One API for email, SMS, and push. <code>{{variable}}</code> template rendering and
+      <p>One API for email, SMS, push, and an in-app inbox. <code>{{variable}}</code> template rendering and
       delivery statuses of <code>sent</code>, <code>failed</code>, <code>partial</code>, or <code>pending</code>.
       <code>strategy: 'fallback'</code> tries channels in order until one delivers.</p>
     </div>
@@ -359,6 +413,22 @@ const next = await profiles.search({ query: 'charles', limit: 20, cursor: page.n
       <h3>Resilience</h3>
       <p>Exponential backoff (<code>retryDelayMs * factor ** (attempts - 1)</code>, capped),
       per-channel retry of partial failures, dead-letter capture, and <code>replayDeadLetters()</code>.</p>
+    </div>
+    <div class="card">
+      <h3>No double sends</h3>
+      <p>With <code>idempotencyKey</code>, repeating a <code>send()</code> or <code>schedule()</code> returns the first result.</p>
+    </div>
+    <div class="card">
+      <h3>Preferences</h3>
+      <p>Opt-outs per channel and category, checked at delivery. Essential categories such as security still go out.</p>
+    </div>
+    <div class="card">
+      <h3>Digests</h3>
+      <p><code>createNotificationDigest()</code> combines a window of notifications into one, then follows the normal schedule path.</p>
+    </div>
+    <div class="card">
+      <h3>In-app inbox</h3>
+      <p><code>InboxChannelAdapter</code> stores items with an unread count, paging and mark-read.</p>
     </div>
   </div>
 <pre><code>import {
@@ -412,6 +482,7 @@ await notifications.send({
       <tr><td><code>withFetchAuth(handler, guard, requirements)</code></td><td>Guard fetch-style handlers (Next.js, Hono, workers).</td></tr>
       <tr><td><code>toHttpErrorResponse(error)</code></td><td>Map any error to <code>{ status, body }</code> for consistent API responses.</td></tr>
       <tr><td><code>HttpChannelAdapter</code></td><td>POST rendered notifications to a provider endpoint with headers, transform, and timeout options.</td></tr>
+      <tr><td><code>createResendEmailAdapter()</code>, <code>createTwilioSmsAdapter()</code>, <code>createFcmPushAdapter()</code></td><td>Send through a real provider, with errors marked retryable or permanent.</td></tr>
       <tr><td><code>createNotificationWorker(service, { intervalMs })</code></td><td>Drain scheduled notifications via <code>runOnce()</code> (cron) or <code>start()</code>/<code>stop()</code> (worker).</td></tr>
       <tr><td><code>replayDeadLetters({ service, store })</code></td><td>Re-queue dead-lettered notifications after an outage.</td></tr>
     </tbody>
@@ -522,6 +593,7 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
       <tr><td><code>social.js</code></td><td>Password sign-up and sign-in (scrypt hashes, login throttling, rehash on login), keyring-signed tokens, guarded routes, refresh rotation with replay detection, session introspection, single/session/global logout, role registry.</td></tr>
       <tr><td><code>workout.js</code></td><td>Inherited-role permissions, <code>authorize()</code> in service code, scheduled push nudges with backoff, cancellation, dead lettering.</td></tr>
       <tr><td><code>travel.js</code></td><td>Immediate and scheduled multi-channel reminders drained by a worker, pending listing, cancellation, dead-letter capture and replay.</td></tr>
+      <tr><td><code>secure-accounts.js</code></td><td>Email verification, password + TOTP or passkey sign-in, step-up, device sessions, password reset, JWKS, audit, and inbox digests on one record store.</td></tr>
       <tr><td><code>basa.js</code></td><td>RBAC-guarded order operations, policy-enforced profile CRUD, scheduled email/SMS order updates.</td></tr>
     </tbody>
   </table>

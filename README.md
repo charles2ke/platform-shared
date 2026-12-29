@@ -19,6 +19,7 @@ src/
   notifications/   Unified send/schedule API, template rendering, channel adapters
   shared/          Environment config, structured errors, logging hooks
   adapters/        Framework/provider adapters: HTTP middleware, HTTP channel, worker loop
+  storage/         MongoDB stores for accounts, profiles, and records
 examples/          Integration stubs for social, travel, workout, and basa
 ```
 
@@ -26,7 +27,8 @@ examples/          Integration stubs for social, travel, workout, and basa
 
 ### Auth
 
-- Issues and verifies HMAC SHA-256 JWT access and refresh tokens.
+- Issues and verifies JWT access and refresh tokens, signed with HS256 or, through a keyring, ES256/RS256 with a JWKS endpoint.
+- Opt-in modules add [email verification and password reset](#verify-emails-and-reset-passwords), [TOTP and step-up](#require-a-second-factor), [passkeys](#sign-in-with-passkeys), [OIDC login](#sign-in-with-google-microsoft-or-another-oidc-provider), [device sessions](#list-and-end-device-sessions) and [organisations](#organisations-and-invitations).
 - `createJwtKeyring({ keys: [{ id, secret }], activeKeyId })` rotates signing keys without logging users out. Pass `keyring` instead of `secret` to `issueToken()`, `verifyToken()`, `issueTokenPair()`, `refreshAccessToken()`, `rotateTokenPair()`, or `createAuthGuard()`. New tokens are signed with the active key and carry its id in the JWT `kid` header; verification uses only the key that `kid` names (unknown ids fail with `AUTH_UNKNOWN_KEY_ID`, 401). Tokens without a `kid` (issued with a plain `secret`) are checked against every key, so adopting a keyring is seamless. Passing both `secret` and `keyring` fails with `AUTH_INVALID_KEYRING` (500). Secrets live in private fields and never serialize.
 - Covers the full token lifecycle: `issueTokenPair()`, `refreshAccessToken()`, `rotateTokenPair()` for refresh-token rotation, and revocation through a `TokenRevocationStore`.
 - `rotateTokenPair()` detects refresh-token replay: presenting an already-rotated refresh token revokes every session for the subject (unless `revokeSubjectOnReuse: false`), invokes the optional `onReuseDetected({ subject, payload })` hook, and throws `AUTH_REFRESH_TOKEN_REUSED`.
@@ -53,17 +55,18 @@ examples/          Integration stubs for social, travel, workout, and basa
 ### Notifications
 
 - Provides one API for sending or scheduling notifications.
-- Supports email, SMS, and push channel abstraction.
+- Supports email, SMS, push, and in-app inbox channels.
+- Opt-in: [idempotency keys](#avoid-double-sends), [channel preferences](#respect-channel-preferences), [digests](#combine-notifications-into-digests) and an [inbox](#add-an-in-app-inbox).
 - `strategy: 'fallback'` tries `channels` in order and stops at the first channel that does not fail (for example push, then SMS, then email); the result is `sent` if any channel delivered. The default `strategy: 'all'` delivers on every channel.
 - Quiet hours: when a notification carries `quietHours: { start: '22:00', end: '07:00', timezone }`, `send()` queues it for the end of the window (result `status: 'pending'`, `deferred: true`) and `schedule()` shifts times that fall inside the window. `bypassQuietHours: true` sends urgent messages immediately. `quietHoursFromProfile(profile)` reads `profile.preferences.quietHours` and defaults the timezone to `profile.timezone`. Quiet hours are evaluated at `send()`/`schedule()` time; retries queued by `dispatchScheduled()` are not re-checked.
 - Renders `{{variable}}` template placeholders from provided variables.
-- Returns delivery status objects with `sent`, `failed`, `partial`, or `pending` states.
+- Returns delivery status objects with `sent`, `failed`, `partial`, `pending`, or (with preferences) `suppressed` states.
 - Includes an in-memory scheduling workflow via `schedule()` and `dispatchScheduled()` for queue handoff patterns.
 - Ships a `NotificationScheduler` interface plus `InMemoryNotificationScheduler` (enqueue/dequeueDue/requeue/countPending/list) as a reference queue adapter.
 - Retries use configurable exponential backoff: `retryDelayMs * retryBackoffFactor ** (attempts - 1)`, capped by `maxRetryDelayMs`. `retryDelayFor(attempts)` exposes the computed delay.
 - Exhausted retries (or schedulers without `requeue()`) call the optional `onDeadLetter({ notification, attempts, reason })` hook; `dispatchScheduled()` reports `retried` and `deadLettered` counts and per-result `attempts`, `retryScheduledFor`, and `deadLettered`.
 - `dispatchScheduled()` returns `pending` plus `pendingKnown`; when an injected scheduler does not expose `countPending()`, `pending` is `0` and `pendingKnown` is `false`.
-- In-memory retries honor `maxScheduleAttempts` and `retryDelayMs`; injected schedulers can support retries by implementing `requeue()`.
+- In-memory retries honor `maxScheduleAttempts` and `retryDelayMs`; injected schedulers can support retries by implementing `requeue()`. Schedulers that return a `leaseId` receive it as the fourth `requeue()` argument and resolve `false` to drop the retry of an entry cancelled during the attempt.
 - `maxScheduleAttempts` bounds total delivery attempts (initial attempt included). Scheduler adapters should return wrapped due entries as `{ notification, scheduledFor }` (or `{ notification, when }`).
 - `listScheduled()` returns pending entries and `cancelScheduled(notificationId)` drops queued deliveries (trip cancelled, workout completed early); injected schedulers must implement `list()` and `cancel()` for these.
 - Partial failures are retried per channel: only the channels that failed are re-queued (`result.retryChannels`), so delivered channels are never sent twice. Set `retryPartialFailures: false` to keep the previous behavior.
@@ -75,7 +78,7 @@ examples/          Integration stubs for social, travel, workout, and basa
 
 - `createExpressAuthMiddleware(guard, { requirements })` mounts a guard in Express/Connect apps and answers with the shared error envelope; `withFetchAuth(handler, guard, requirements)` does the same for fetch-style route handlers (Next.js, Hono, workers).
 - `toHttpErrorResponse(error)` maps any error to `{ status, body }` for consistent API error responses.
-- `HttpChannelAdapter` is a concrete channel adapter that POSTs rendered notifications to a provider endpoint, with `headers`, `transform`, and `timeoutMs` options.
+- `HttpChannelAdapter` is a concrete channel adapter that POSTs rendered notifications to a provider endpoint, with `headers`, `transform`, and `timeoutMs` options. [Resend, Twilio and FCM adapters](#send-through-real-providers) build on it.
 - `createNotificationWorker(service, { intervalMs })` drains scheduled notifications from a cron trigger (`runOnce()`) or a long-running worker (`start()` / `stop()`), and `replayDeadLetters({ service, store })` re-queues dead-lettered notifications after an outage.
 
 ### Runtime
@@ -90,6 +93,7 @@ examples/          Integration stubs for social, travel, workout, and basa
 
 ### Shared
 
+- `RecordStore` is the [persistence contract](#keep-state-in-one-record-store) of the stateful opt-in modules, and `AuditSink` the [audit contract](#record-who-did-what).
 - `loadConfig()` reads environment configuration.
 - `PlatformError` gives structured error objects with code, status, message, and details.
 - Logger hooks accept any object with `debug`, `info`, `warn`, and `error` methods.
@@ -110,6 +114,17 @@ Copy `.env.example` and set values in each app environment.
 | `PLATFORM_DEFAULT_FROM_EMAIL` | No | Default email sender for provider adapters. |
 | `PLATFORM_DEFAULT_SMS_SENDER` | No | Default SMS sender for provider adapters. |
 | `PLATFORM_DEFAULT_PUSH_SENDER` | No | Default push sender for provider adapters. |
+
+## Installation
+
+Install a tagged version straight from GitHub, or from npm once a release has been published:
+
+```bash
+npm install github:charles2ke/platform-shared#v0.3.0
+npm install @charles2ke/platform-shared
+```
+
+See [`CHANGELOG.md`](CHANGELOG.md) for changes and migration steps.
 
 ## Usage snippets
 
@@ -401,6 +416,191 @@ worker.getStats(); // { runs, failures, skipped, lastDurationMs, ... }
 worker.stop();
 ```
 
+### Keep state in one record store
+
+Every stateful opt-in feature takes a `store` implementing the small `RecordStore` contract. Use `InMemoryRecordStore` for tests and `MongoRecordStore` across instances; other databases implement seven methods (`get`, `insert`, `replace`, `take`, `delete`, `list`, `count`).
+
+```js
+import { MongoRecordStore } from '@charles2ke/platform-shared/storage';
+
+const store = new MongoRecordStore({ collection: db.collection('platform_records'), encryptionKey });
+await store.ensureIndexes(); // once at startup; includes the expiry index
+```
+
+Several instances share revocations, lockouts and the notification queue through it:
+
+```js
+const revocationStore = new SharedTokenRevocationStore({ store });
+await revocationStore.refresh(); // load before serving traffic
+revocationStore.start();         // then poll in the background (5 s by default)
+
+const throttle = createSharedLoginThrottle({ store });
+await throttle.attempt(`account:${email}`); // counts first, throws while locked
+
+const scheduler = new RecordNotificationScheduler({ store });
+```
+
+`isRevoked()` stays synchronous, so another instance can accept a revoked access token until its next poll, and for longer while the database is down. Alert on `revocationStore.lastRefreshedAt`. Rotate refresh tokens with `await rotateSharedTokenPair()`, which allows one use across all instances. `retentionSeconds` (90 days) must be at least your longest refresh-token lifetime.
+
+### Let other services verify tokens without the secret
+
+```js
+const keyring = createJwtKeyring({ keys: [{ id: '2027-01', privateKey: process.env.JWT_PRIVATE_KEY, algorithm: 'ES256' }] });
+app.get('/.well-known/jwks.json', (req, res) => res.json(keyring.toJwks())); // Express
+// In a fetch-style server, use createJwksHandler(keyring): it returns a cacheable Response.
+
+// In another service:
+const jwks = createRemoteJwks({ url: 'https://id.example.com/.well-known/jwks.json' });
+const payload = verifyToken(token, { keyring: await jwks.keyringFor(token), issuer, audience: 'orders', expectedUse: 'access' });
+```
+
+A keyring may mix HS256, ES256 and RS256 keys. Each key works with one algorithm only, and HS256 secrets never appear in the JWKS. Always check `audience`: every service can now verify every token.
+
+### Verify emails and reset passwords
+
+```js
+const oneTimeTokens = createOneTimeTokenService({ store });
+const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id });
+// In the reset handler:
+const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
+```
+
+Tokens are single-use, expire, are stored only as hashes, and a new one replaces the previous one for the same purpose and subject. Put the address in `data` when verifying an email, so the link proves only that address. End the user's sessions after a reset.
+
+### Require a second factor
+
+```js
+const totp = createTotpService({ store, encryptionKey, issuer: 'Social' });
+const { secret, uri } = await totp.beginEnrolment({ subject, accountName: email }); // show uri as a QR code
+const { recoveryCodes } = await totp.confirmEnrolment({ subject, code });           // show once
+
+const { method } = await totp.verify({ subject, code });
+issueTokenPair({ subject, keyring, claims: createAuthenticationClaims({ methods: ['pwd', method] }) });
+
+guard(request, { amr: ['mfa'], maxAuthAgeSeconds: 300 }); // AUTH_STEP_UP_REQUIRED (401) otherwise
+```
+
+The same requirements work in `authorize()` and access policies. Refreshing tokens keeps the original `auth_time`, so it never makes an old sign-in look recent.
+
+### Sign in with passkeys
+
+```js
+const passkeys = createPasskeyService({ store, rpId: 'example.com', rpName: 'Social', origins: ['https://app.example.com'] });
+
+const creation = await passkeys.startRegistration({ subject, userName: email });
+await passkeys.finishRegistration({ subject, credential, name: 'Laptop' });
+
+const request = await passkeys.startAuthentication();
+const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential });
+```
+
+In the browser, pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` and send back `credential.toJSON()`. Keep the challenge in the browser's session cookie and compare it as well, so a response cannot be used in another browser. Attestation is not checked, so do not rely on a passkey's make or model.
+
+### Sign in with Google, Microsoft or another OIDC provider
+
+```js
+const google = createOidcClient({ issuer: 'https://accounts.google.com', clientId, clientSecret, redirectUri, store });
+const { url, state } = await google.start({ returnTo: '/feed' }); // set state in an HttpOnly, SameSite=Lax cookie, then redirect
+
+const { identity, returnTo } = await google.finish({ params: new URL(request.url).searchParams, expectedState: cookies.state });
+const { profile, created } = await createIdentityLinker({ store, profiles }).resolve(identity);
+```
+
+The client uses the authorization code flow with PKCE, state and nonce. Accounts are matched by issuer and subject, never by email: to connect a provider to an existing account, call `link()` while that user is signed in. Microsoft needs a tenant-specific issuer (`common` is refused), and GitHub sign-in is not OIDC, so it is not supported.
+
+### List and end device sessions
+
+```js
+const sessions = createSessionService({ store, revocationStore });
+await sessions.track(refreshPayload, { device: { name: 'Pixel 9' } });
+await sessions.list(subject, { currentSessionId: principal.sessionId });
+await sessions.revoke({ subject, sessionId });
+```
+
+`refreshPayload` is the verified refresh token. Pass `sessionId: refreshPayload.sid` when rotating and call `touch()` with the new refresh payload, so each device stays one entry.
+
+### Organisations and invitations
+
+```js
+const organizations = createOrganizationService({ store, tokens: oneTimeTokens, roles: { owner: ['*'], editor: ['doc:write'] } });
+const { id } = await organizations.create({ name: 'Acme', owner: principal.id });
+const { token } = await organizations.invite({ organizationId: id, actor: principal.id, email, role: 'editor' });
+await organizations.acceptInvitation({ token, subject, verifiedEmail });
+
+const member = await organizations.principalFor({ organizationId: id, principal });
+authorize(member, { permissions: ['doc:write'] });
+```
+
+`principalFor()` replaces the global roles and permissions with those of the organisation. Roles are named `org:<role>`, so they never match a global role. Permissions such as `*` are not renamed: use this principal only for things the organisation owns, not for `ProfileService` or other global services. People outside the organisation get a 404.
+
+### Record who did what
+
+```js
+class AuditTable extends AuditSink {
+  record(event) { return db.collection('audit').insertOne(event); } // { id, at, action, outcome, actor, target, code, details }
+}
+```
+
+Pass it as `audit` to the guard and to the auth, profile and notification services. Details are redacted. A failing sink is logged but does not block the action.
+
+### Avoid double sends
+
+```js
+const notifications = new NotificationService({ adapters, idempotency: createNotificationIdempotency({ store }) });
+await notifications.send(message, { idempotencyKey: `order-${order.id}-shipped` });
+```
+
+A repeated call returns the first result with `replayed: true`. Reusing a key for a different notification, or while the first call is still running, fails with 409. If nothing was delivered the key is free again. Keys last 24 hours and belong to one principal. After a crash in the middle of a send, the key unlocks after `lockSeconds` (300) and a repeat may deliver again, unless the provider also removes duplicates (Resend does; Twilio does not).
+
+### Respect channel preferences
+
+```js
+const preferences = createNotificationPreferences({ store });
+await preferences.set(userId, { channels: { sms: false }, categories: { marketing: false, likes: { email: false } } });
+
+new NotificationService({ adapters, preferences, essentialCategories: ['security'] });
+```
+
+Preferences are checked at delivery, so opting out also stops notifications already scheduled. Blocked channels are listed in `suppressedChannels`; the status is `suppressed` when none remain, and nothing is retried. Fallback skips to the next allowed channel. Notifications need `to.userId`; without it, or when preferences cannot be read, nothing is sent. To keep preferences on the profile, pass `{ get: async (id) => notificationPreferencesFromProfile(await profiles.get(id)) }`.
+
+### Combine notifications into digests
+
+```js
+const digest = createNotificationDigest({ store, service: notifications, windowSeconds: 3600 });
+await digest.add({ channel: 'email', category: 'likes', to: { userId, email }, body: '{{name}} liked your post', variables: { name } });
+
+createNotificationWorker(notifications, { digest, intervalMs: 60_000 }).start();
+```
+
+When the window closes, the digest goes through `schedule()`, so policies, quiet hours, preferences, fallback, retries and dead letters all apply. Combined digests are text only by default; use `render({ items, total, category })` to change the text or add HTML.
+
+### Add an in-app inbox
+
+```js
+const inbox = createInbox({ store });
+const notifications = new NotificationService({ adapters: { inbox: new InboxChannelAdapter({ inbox }), email } });
+await notifications.send({ channels: ['inbox', 'email'], to: { userId, email: address }, subject: 'New follower', body: 'Ada follows you' });
+
+await inbox.list(principal.id, { unreadOnly: true, limit: 20, cursor });
+await inbox.unreadCount(principal.id);
+await inbox.markRead(principal.id, itemId);
+```
+
+Always take the user id from the verified principal, not from the request. Items are kept for 90 days by default.
+
+### Send through real providers
+
+```js
+const adapters = {
+  email: createResendEmailAdapter({ apiKey, from: 'Social <hello@example.com>' }),           // to.email
+  sms: createTwilioSmsAdapter({ accountSid, authToken, from: '+15555550100' }),               // to.phone
+  push: createFcmPushAdapter({ projectId, getAccessToken: createGoogleAccessTokenProvider({ serviceAccount }) }) // to.deviceToken
+};
+new NotificationService({ adapters, skipPermanentFailures: true });
+```
+
+Failures carry `details.retryable` and `details.providerCode`. With `skipPermanentFailures`, failures that cannot succeed (such as an invalid number) are dead-lettered at once instead of retried. Delete a device token when FCM answers `UNREGISTERED`.
+
 ## Downstream integration approach
 
 1. Install or vendor this package in the consuming app.
@@ -409,7 +609,7 @@ worker.stop();
 4. Replace in-memory stores/adapters with app-owned persistence and provider adapters by extending `AccountStore`, `ProfileStore`, `ChannelAdapter`, `NotificationScheduler`, or `TokenRevocationStore` (or supplying objects with the same methods).
 5. Keep domain-specific behavior in the app; keep shared identity/profile/notification contracts here.
 
-See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, `examples/basa.js`, `examples/open-tax-break.js`, and `examples/legacy.js` for starting points. They are executable stubs covered by `tests/examples.test.js` and `tests/downstream-integrations.test.js`:
+See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, `examples/basa.js`, `examples/open-tax-break.js`, `examples/legacy.js`, and `examples/secure-accounts.js` for starting points. They are executable stubs covered by `tests/examples.test.js` and `tests/downstream-integrations.test.js`:
 
 | Example | Shows |
 | --- | --- |
@@ -419,6 +619,7 @@ See `examples/social.js`, `examples/travel.js`, `examples/workout.js`, `examples
 | `basa.js` | RBAC-guarded order operations, policy-enforced profile CRUD (`createAccessPolicy()`), and scheduled email/SMS order updates with pending listing and cancellation. |
 | `open-tax-break.js` | Open-Tax-Break's `user`/`admin` roles on shared JWTs read from its existing `tax_break_token` cookie or an `Authorization` header, Express middleware replacing `requireAuth`/`requireAdmin`, login throttling, server-side logout, and own-profile-only taxpayer profiles (admins manage any). |
 | `legacy.js` | Legacy's `owner`/`moderator` roles applied to `express-session` users (no JWTs), Express middleware replacing `moderatorOnly`, per-account login throttling, password-reset email, and profile-decision emails retried with backoff and dead-lettered instead of dropped. |
+| `secure-accounts.js` | The opt-in modules on one record store: email verification, password + TOTP or passkey sign-in, step-up, device sessions, password reset, JWKS, audit, and inbox digests. |
 | `password-migration.js` | `verifyAndUpgradePassword()`: verifies existing bcrypt/argon2 hashes with an app-supplied verifier and returns a scrypt replacement on success, so accounts migrate on their next sign-in. |
 
 ## Migration/adoption checklist
@@ -552,13 +753,14 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 | Production dependency audit | `.github/workflows/ci.yml` | push, pull request, manual |
 | CodeQL analysis | GitHub code scanning default setup | push, pull request, weekly |
 | Dependency version updates | `.github/dependabot.yml` | weekly |
+| Release to GitHub and npm with provenance | `.github/workflows/release.yml` | `v*.*.*` tag |
 | Documentation site deploy | `.github/workflows/pages.yml` | push to `main` touching `docs/` |
 
 Workflows declare least-privilege `permissions` and check out without persisting credentials.
 
 ### Hardening built into the modules
 
-- HS256 signatures are compared in constant time, and `issuer`, `audience`, and expiry claims are
+- Every JWT key is bound to one algorithm. HS256 signatures are compared in constant time, and `issuer`, `audience`, and expiry claims are
   verified explicitly.
 - JWT keyrings verify a token only with the key its `kid` names, reject unknown key ids, and keep
   secrets in private fields.
@@ -566,6 +768,8 @@ Workflows declare least-privilege `permissions` and check out without persisting
   hashes with older, cheaper settings cost about the same scrypt work as other wrong passwords, and
   `passwordHash` fields are redacted from logs.
 - Refresh-token rotation detects replay and revokes the affected sessions.
+- One-time tokens and recovery codes are stored as hashes, TOTP secrets are encrypted, and each can
+  be used once, even by parallel requests.
 - Revocation stores are synchronous, so a guard cannot be bypassed by an unawaited promise.
 - Access policies are action-keyed, so the same requirements apply to HTTP routes, jobs, and queue
   consumers.
@@ -577,7 +781,9 @@ Workflows declare least-privilege `permissions` and check out without persisting
 
 - [ ] `PLATFORM_JWT_SECRET` is at least 32 random characters, stored in a secret manager, and rotated on a schedule through a `createJwtKeyring()` keyring.
 - [ ] Passwords are stored only as `hashPassword()` hashes, and login endpoints use `createLoginThrottle()`, recording each attempt before the password check.
-- [ ] Token revocation is backed by a shared store or cache when running more than one instance.
+- [ ] With more than one instance, revocation, login throttling and the notification queue use a shared `RecordStore`.
+- [ ] The TOTP encryption key is separate from the JWT keys and backed up; losing it disables every authenticator app.
+- [ ] Sensitive actions require `{ amr: ['mfa'], maxAuthAgeSeconds }`.
 - [ ] Access-token TTLs stay short and refresh rotation is enabled.
 - [ ] TLS terminates in front of every guarded service.
 - [ ] Dead-letter records are monitored and replayed after provider outages.
@@ -594,7 +800,8 @@ whenever public behavior changes.
 
 ## Architecture decisions and next steps
 
-- JWT support is implemented with built-in Node `crypto` and HS256 to avoid introducing dependencies before provider decisions are made.
+- JWT, WebAuthn, TOTP and OIDC support use only built-in Node `crypto` and `fetch`, so the package stays free of runtime dependencies.
+- Stateful modules share one small `RecordStore` contract, so a new database needs one adapter rather than one per feature.
 - Signing keys rotate through `kid`-tagged keyrings, so changing a secret no longer forces every user to log in again.
 - Password hashing uses Node's built-in scrypt instead of bcrypt or Argon2 packages, keeping the package dependency-free; hashes are self-describing PHC strings so their cost can be raised over time.
 - Guards are request-shape based instead of Express/Fastify/Next specific, so each app can adapt them to its framework.
@@ -607,7 +814,7 @@ whenever public behavior changes.
 
 Recommended next steps:
 
-1. Publish the package or configure each app to consume it from GitHub.
-2. Add persistent adapters for each app's user/account/profile data store.
-3. Add real email, SMS, and push adapters behind the existing notification channel interface (`HttpChannelAdapter` covers HTTP providers).
+1. Tag the first release and move one app onto it.
+2. Add persistent adapters for each app's user/account/profile data store (`RecordStore` covers the other state).
+3. Try the Resend, Twilio and FCM adapters with each app's provider accounts.
 4. Standardize role and permission names across `social`, `travel`, `workout`, and `basa`.

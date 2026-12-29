@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
-import { createJwtKeyring, createLoginThrottle, decodeToken, hashPassword, InMemoryAccountStore, verifyToken } from '../src/auth/index.js';
+import { createJwtKeyring, createLoginThrottle, createRemoteJwks, decodeToken, hashPassword, InMemoryAccountStore, totpCode, verifyToken } from '../src/auth/index.js';
 import { CHANNELS, DELIVERY_STATUS, MockChannelAdapter } from '../src/notifications/index.js';
 import { createBasaIntegration } from '../examples/basa.js';
+import { createSecureAccounts } from '../examples/secure-accounts.js';
 import { createSocialPlatform } from '../examples/social.js';
 import { createTravelNotifications } from '../examples/travel.js';
 import { createWorkoutIntegration } from '../examples/workout.js';
+import { createAuthenticator } from './helpers/authenticator.js';
 
 const jwtSecret = 'example-secret-that-is-long-enough-abc';
 
@@ -232,4 +235,61 @@ test('travel and basa examples expose pending queues and cancellation', async ()
   assert.deepEqual((await basa.pendingOrderUpdates()).map((entry) => entry.notification.id), ['order-o-2']);
   assert.deepEqual(await basa.cancelOrderUpdate({ id: 'o-2' }), { notificationId: 'order-o-2', cancelled: 1 });
   assert.equal((await basa.dispatchDueOrderUpdates(when)).processed, 0);
+});
+
+test('secure accounts example covers verification, MFA, passkeys, sessions, reset and digests', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const clock = { time: Date.now() };
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, passwordOptions: { cost: 2 ** 14 }, now: () => clock.time });
+  const lastLink = () => email.deliveries.at(-1).message.body.split('#')[1];
+  const login = { email: 'ada@example.com', password: 'correct horse battery' };
+
+  await app.register({ id: 'u1', ...login });
+  await assert.rejects(app.signIn(login), { code: 'AUTH_EMAIL_NOT_VERIFIED' });
+  const verification = lastLink();
+  await app.verifyEmail(verification);
+  await assert.rejects(app.verifyEmail(verification), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+
+  const simple = await app.signIn({ ...login, device: { name: 'Phone' } });
+  assert.throws(() => app.requireRecentMfa(bearer(simple.accessToken)), { code: 'AUTH_STEP_UP_REQUIRED' });
+  const { secret } = await app.totp.beginEnrolment({ subject: 'u1', accountName: login.email });
+  const { recoveryCodes } = await app.totp.confirmEnrolment({ subject: 'u1', code: totpCode(secret, { time: clock.time }) });
+  clock.time += 30_000;
+
+  const { mfaChallenge } = await app.signIn(login);
+  await assert.rejects(app.completeSignIn({ mfaChallenge, code: 'wrong' }), { code: 'AUTH_INVALID_MFA_CODE' });
+  const strong = await app.completeSignIn({ mfaChallenge, code: totpCode(secret, { time: clock.time }), device: { name: 'Laptop' } });
+  assert.equal(app.requireRecentMfa(bearer(strong.accessToken)).id, 'u1');
+  await assert.rejects(app.completeSignIn({ mfaChallenge, recoveryCode: recoveryCodes[0] }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+
+  const verifier = await createRemoteJwks({ url: 'https://app.example.com/jwks', fetchImpl: async () => app.jwks() }).keyringFor(strong.accessToken);
+  assert.equal(verifyToken(strong.accessToken, { keyring: verifier, audience: 'secure-accounts' }).sub, 'u1');
+
+  const refreshed = await app.refresh(strong.refreshToken);
+  assert.deepEqual((await app.sessions.list('u1')).map(({ device }) => device.name).sort(), ['Laptop', 'Phone']);
+  assert.equal(app.requireRecentMfa(bearer(refreshed.accessToken)).id, 'u1');
+
+  const authenticator = createAuthenticator({ rpId: 'app.example.com' });
+  await app.passkeys.finishRegistration({ subject: 'u1', credential: authenticator.create(await app.passkeys.startRegistration({ subject: 'u1', userName: login.email })) });
+  const passkey = await app.signInWithPasskey({ credential: authenticator.get(await app.passkeys.startAuthentication()), device: { name: 'Key' } });
+  assert.equal(app.requireRecentMfa(bearer(passkey.accessToken)).id, 'u1');
+
+  const sent = email.deliveries.length;
+  await app.requestPasswordReset('nobody@example.com');
+  assert.equal(email.deliveries.length, sent);
+  await app.requestPasswordReset(login.email);
+  await app.resetPassword({ token: lastLink(), password: 'another long password' });
+  for (const { accessToken } of [simple, refreshed, passkey]) {
+    assert.throws(() => app.requireMember(bearer(accessToken)), { code: 'AUTH_TOKEN_REVOKED' });
+  }
+  await assert.rejects(app.signIn(login), { code: 'AUTH_INVALID_CREDENTIALS' });
+
+  await app.notifyLike('u1', 'Bob');
+  await app.notifyLike('u1', 'Eve');
+  clock.time += 3_600_000;
+  assert.equal((await app.worker.runOnce(new Date(clock.time))).processed, 1);
+  assert.equal(await app.inbox.unreadCount('u1'), 1);
+  assert.match((await app.inbox.list('u1')).items[0].body, /Bob liked your post\n.*Eve liked your post/);
 });

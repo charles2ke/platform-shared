@@ -40,9 +40,23 @@ export class RecordNotificationScheduler extends NotificationScheduler {
     return entry;
   }
 
-  /** @param {any} notification @param {Date|string|number} scheduledFor @param {number} attempts @returns {Promise<LeasedSchedulerEntry>} */
-  async requeue(notification, scheduledFor, attempts) {
-    return this.enqueue(notification, scheduledFor, attempts);
+  /**
+   * Puts a leased entry back for a later attempt. False when the entry was
+   * cancelled, or taken over by another worker, in the meantime.
+   * @param {any} notification
+   * @param {Date|string|number} scheduledFor
+   * @param {number} attempts
+   * @param {string} [leaseId]
+   * @returns {Promise<LeasedSchedulerEntry|false>}
+   */
+  async requeue(notification, scheduledFor, attempts, leaseId) {
+    if (leaseId === undefined) {
+      return this.enqueue(notification, scheduledFor, attempts);
+    }
+    const order = toTime(scheduledFor);
+    const entry = { notification, scheduledFor: new Date(order).toISOString(), attempts };
+    const { key, version } = parseLease(leaseId);
+    return await this.#store.replace(key, entry, { version, group: GROUP, order }) && entry;
   }
 
   /** @param {Date|string|number} [now] @returns {Promise<LeasedSchedulerEntry[]>} */
@@ -60,8 +74,8 @@ export class RecordNotificationScheduler extends NotificationScheduler {
 
   /** Removes a processed entry. False when the lease was lost or the entry cancelled. @param {string} leaseId @returns {Promise<boolean>} */
   async acknowledge(leaseId) {
-    const separator = leaseId.indexOf(':');
-    return this.#store.delete(leaseId.slice(separator + 1), { version: Number(leaseId.slice(0, separator)) });
+    const { key, version } = parseLease(leaseId);
+    return this.#store.delete(key, { version });
   }
 
   /** @param {string} notificationId @returns {Promise<number>} */
@@ -86,6 +100,11 @@ export class RecordNotificationScheduler extends NotificationScheduler {
     }
     return entries;
   }
+}
+
+function parseLease(leaseId) {
+  const separator = leaseId.indexOf(':');
+  return { key: leaseId.slice(separator + 1), version: Number(leaseId.slice(0, separator)) };
 }
 
 function prefixFor(notificationId) {

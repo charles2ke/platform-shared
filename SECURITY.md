@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | Yes |
-| `< 0.2` | No |
+| `0.3.x` | Yes |
+| `< 0.3` | No |
 
 ## Reporting a vulnerability
 
@@ -27,7 +27,7 @@ or rejection within 10 business days.
 This package is a library, not a service. Downstream applications own transport
 security, persistence, and secret storage. The library provides:
 
-- HS256 JWT issuing/verification built on Node's `crypto` with constant-time
+- HS256, ES256 and RS256 JWT issuing/verification built on Node's `crypto` with constant-time
   signature comparison, and explicit `issuer`/`audience`/expiry checks.
 - Signing-key rotation through `createJwtKeyring()`: tokens carry the signing key
   id (`kid`), verification uses only the key that id names, unknown ids are
@@ -46,6 +46,21 @@ security, persistence, and secret storage. The library provides:
   (`toHttpErrorResponse()`); it does not sanitize `error.message` or `PlatformError.details`, so
   callers are responsible for not putting sensitive data into either.
 
+## Threat notes for the opt-in modules
+
+| Module | Threats handled | Left to the application |
+| --- | --- | --- |
+| ES256/RS256 and JWKS | Algorithm confusion (each key is bound to one algorithm), secrets leaking into the JWKS, key-id floods (refetch cooldown) | Check `audience` in every service. Serve and fetch the JWKS over HTTPS. |
+| Email verification, password reset | Database leak (only hashes stored), replay and parallel use (atomic take), use for another purpose, expiry | Keep tokens out of logs and `Referer` headers. Rate-limit requests, and answer the same way, in about the same time, for unknown emails. End sessions after a reset. |
+| TOTP and recovery codes | Database leak (secrets encrypted, codes hashed), code replay, guessing (lockout), timing | Require a recent sign-in before enrolling or disabling. TOTP does not stop real-time phishing; passkeys do. |
+| Passkeys | Phishing (origin and site checks), challenge replay and expiry, forged signatures, cloned keys (counter regression) | Bind the challenge to the browser session. Attestation is not verified. Require a recent sign-in before adding one. |
+| OIDC login | Login CSRF (state cookie), code interception (PKCE), ID-token replay (nonce), wrong issuer or audience, open redirect, takeover by matching email | Set the state cookie `HttpOnly`, `Secure`, `SameSite=Lax`. Link accounts only while signed in. |
+| Sessions and shared revocation | Refresh-token reuse across instances | An instance can accept a revoked access token until its next poll (5 s), or longer while the store is down; keep access tokens short. |
+| Organisations | Role escalation through invitations (the inviter's rights are checked again on acceptance), forwarded invitations (bound to the email) | Pass only a verified email to `acceptInvitation()`. |
+| Inbox, preferences, digests | Reading another user's items, template injection through digest text, opt-out bypass | Take the user id from the verified principal. |
+
+These modules have been tested with automated tests only, not by an independent security audit.
+
 ## Operational requirements for consumers
 
 - Set `PLATFORM_JWT_SECRET` to at least 32 random characters; never commit it.
@@ -57,8 +72,8 @@ security, persistence, and secret storage. The library provides:
   time, never lower it. Protect login endpoints with `createLoginThrottle()`,
   recording each attempt before awaiting the password check, and provision memory
   for concurrent logins (each default scrypt hash uses about 128 MiB).
-- Back token revocation with a shared cache/store when running multiple instances;
-  the in-memory store is per-process only.
+- Use `SharedTokenRevocationStore` and `createSharedLoginThrottle()` when running multiple
+  instances; the in-memory versions are per-process only.
 - Keep access-token TTLs short (the default is 900 seconds) and prefer rotation
   over long-lived refresh tokens.
 - Terminate TLS in front of any service using these guards.

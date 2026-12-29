@@ -237,7 +237,9 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
     /**
      * Narrows a signed-in principal to one organisation: its roles and
      * permissions there replace the global ones, and `claims` stay available
-     * for step-up checks. Use it with `authorize()` or an access policy.
+     * for step-up checks. Use it with `authorize()` or an access policy for
+     * things the organisation owns. Roles are named `org:<role>`, so a global
+     * role with the same name can never apply.
      * @param {{organizationId: string, principal: import('./rbac.js').Principal}} input
      * @returns {Promise<import('./rbac.js').Principal & {organizationId: string}>}
      */
@@ -246,7 +248,8 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
       if (!member) {
         throw notFound();
       }
-      return { ...principal, organizationId, roles: [member.role], effectiveRoles: registry.rolesFor?.([member.role]), permissions: permissionsOf(member.role) };
+      const scopedRoles = (registry.rolesFor?.([member.role]) ?? [member.role]).map((role) => `org:${role}`);
+      return { ...principal, organizationId, roles: scopedRoles, effectiveRoles: scopedRoles, permissions: permissionsOf(member.role) };
     }
   };
 }

@@ -222,13 +222,52 @@ test('a failed or interrupted digest is retried without being scheduled twice', 
   assert.equal(failed[0].error.message, 'bad template');
   broken = false;
   clock.time += 60_000;
-  const remove = store.delete;
-  store.delete = async () => { throw new Error('crash'); };
+  const replace = store.replace;
+  store.replace = async (key, value, options) => {
+    if (options.group === undefined && key.startsWith('digest:')) { throw new Error('crash'); }
+    return replace.call(store, key, value, options);
+  };
   await digest.flush();
-  store.delete = remove;
+  store.replace = replace;
   clock.time += 60_000;
   assert.equal((await digest.flush()).flushed, 1);
   assert.equal((await service.listScheduled()).length, 1);
+});
+
+test('an item added while its window is being sent goes into the next one', async () => {
+  const { store, now, clock, service, adapters } = setup(({ store, now }) => ({ idempotency: createNotificationIdempotency({ store, now }) }));
+  const digest = createNotificationDigest({ store, service, now });
+  await digest.add({ ...message, body: 'first', html: '<p>first</p>' });
+  const get = store.get;
+  store.get = async (key) => {
+    store.get = get;
+    clock.time += 3_600_000;
+    await digest.flush();
+    return store.get(key);
+  };
+  await digest.add({ ...message, body: 'late' });
+  clock.time += 3_600_000;
+  assert.equal((await digest.flush()).flushed, 1);
+  await service.dispatchScheduled({ now: clock.time });
+  assert.deepEqual(adapters.email.deliveries.map(({ message: { body, html } }) => [body, html]), [['first', '<p>first</p>'], ['late', undefined]]);
+
+  await digest.add({ ...message, html: '<p>a</p>' });
+  await digest.add({ ...message, html: '<p>b</p>' });
+  clock.time += 3_600_000;
+  await digest.flush();
+  await service.dispatchScheduled({ now: clock.time });
+  assert.equal(adapters.email.deliveries.at(-1).message.html, undefined, 'a combined digest never shows only one item');
+});
+
+test('cancelling during a failing delivery stops the retry', async () => {
+  const { store } = setup();
+  const service = new NotificationService({
+    adapters: { email: { send: async () => { await service.cancelScheduled('n1'); throw new Error('down'); } } },
+    scheduler: new RecordNotificationScheduler({ store })
+  });
+  await service.schedule(message, NOON);
+  const { retried, deadLettered, pending } = await service.dispatchScheduled({ now: NOON });
+  assert.deepEqual([retried, deadLettered, pending], [0, 0, 0]);
 });
 
 test('digest failures reach retries and the dead-letter store through the worker', async () => {

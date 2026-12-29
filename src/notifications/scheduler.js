@@ -23,8 +23,12 @@ export class NotificationScheduler {
     return notImplemented('dequeueDue');
   }
 
-  /** @param {any} notification @param {Date|string|number} scheduledFor @param {number} attempts @returns {Promise<SchedulerEntry>} */
-  async requeue(notification, scheduledFor, attempts) {
+  /**
+   * Leasing schedulers also get the `leaseId` and resolve false when the entry was cancelled meanwhile.
+   * @param {any} notification @param {Date|string|number} scheduledFor @param {number} attempts @param {string} [leaseId]
+   * @returns {Promise<SchedulerEntry|false>}
+   */
+  async requeue(notification, scheduledFor, attempts, leaseId) {
     return notImplemented('requeue');
   }
 
