@@ -509,7 +509,7 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
       <tr><td><code>PLATFORM_DEFAULT_FROM_EMAIL</code></td><td>No</td><td>Default email sender for provider adapters.</td></tr>
       <tr><td><code>PLATFORM_DEFAULT_SMS_SENDER</code></td><td>No</td><td>Default SMS sender for provider adapters.</td></tr>
       <tr><td><code>PLATFORM_DEFAULT_PUSH_SENDER</code></td><td>No</td><td>Default push sender for provider adapters.</td></tr>
-      <tr><td><code>PLATFORM_ENV</code></td><td>No</td><td>Environment name read by <code>loadConfig()</code> and chaos helpers; takes precedence over <code>NODE_ENV</code>.</td></tr>
+      <tr><td><code>PLATFORM_ENV</code></td><td>No</td><td>Environment name read by <code>loadConfig()</code> and chaos helpers; takes precedence over <code>NODE_ENV</code>, even when empty. Set it to <code>production</code> or <code>prod</code> on production hosts, or leave it unset so <code>NODE_ENV</code> applies.</td></tr>
       <tr><td><code>NODE_ENV</code></td><td>No</td><td>Fallback environment name; <code>loadConfig()</code> defaults to <code>development</code>. Chaos refuses to arm when the name is <code>production</code> or <code>prod</code>, unless <code>allowInProduction</code> is set.</td></tr>
       <tr><td><code>PLATFORM_OPS_HOST</code></td><td>No</td><td>Ops server bind address, defaults to <code>0.0.0.0</code> (all IPv4 interfaces); do not expose it publicly.</td></tr>
       <tr><td><code>PLATFORM_OPS_PORT</code></td><td>No</td><td>Ops server port for probes and <code>/metrics</code>, defaults to <code>9090</code>.</td></tr>

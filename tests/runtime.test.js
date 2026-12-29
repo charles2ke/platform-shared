@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import test from 'node:test';
 import { loadConfig, requireJwtSecret } from '../src/shared/config.js';
+import { chaosFromEnv } from '../src/shared/chaos.js';
 import {
   createBackgroundWorker,
   createGracefulShutdown,
@@ -342,4 +343,35 @@ test('configuration reads environment values and validates the JWT secret', () =
   assert.equal(config.profile.defaultLocale, 'fr-CA');
   assert.equal(requireJwtSecret(config), 'a'.repeat(32));
   assert.throws(() => requireJwtSecret(loadConfig({})), /PLATFORM_JWT_SECRET/);
+  assert.equal(loadConfig({}).environment, 'development');
+  assert.equal(loadConfig({ PLATFORM_ENV: 'staging', NODE_ENV: 'production' }).environment, 'staging');
+  assert.equal(loadConfig({ PLATFORM_ENV: '', NODE_ENV: 'production' }).environment, '');
+});
+
+test('chaos environment precedence and production safeguards', async () => {
+  const enabled = { PLATFORM_CHAOS_ENABLED: 'true', PLATFORM_CHAOS_FAILURE_RATE: '1' };
+  assert.equal(chaosFromEnv({ NODE_ENV: 'staging' }).enabled, false);
+
+  for (const env of [
+    { NODE_ENV: 'production' },
+    { NODE_ENV: 'prod' },
+    { PLATFORM_ENV: 'production', NODE_ENV: 'staging' },
+    { PLATFORM_ENV: 'prod', NODE_ENV: 'staging' }
+  ]) {
+    const chaos = chaosFromEnv({ ...enabled, ...env });
+    assert.equal(chaos.enabled, false);
+    assert.equal(chaos.arm(), false);
+    assert.equal(await chaos.run(() => 'ok'), 'ok');
+  }
+
+  const staging = chaosFromEnv({ ...enabled, PLATFORM_ENV: 'staging', NODE_ENV: 'production' }, { random: () => 0 });
+  assert.equal(staging.enabled, true);
+  await assert.rejects(() => staging.run(() => 'ok'), (error) => error.code === 'CHAOS_INJECTED_FAILURE');
+
+  const empty = chaosFromEnv({ ...enabled, PLATFORM_ENV: '', NODE_ENV: 'production' });
+  assert.equal(empty.enabled, true);
+
+  const overridden = chaosFromEnv({ ...enabled, NODE_ENV: 'production' }, { allowInProduction: true, random: () => 0 });
+  assert.equal(overridden.enabled, true);
+  await assert.rejects(() => overridden.run(() => 'ok'), (error) => error.code === 'CHAOS_INJECTED_FAILURE');
 });
