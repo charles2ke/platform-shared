@@ -8,7 +8,7 @@ import { noopLogger } from '../shared/logger.js';
  * long-running worker process.
  *
  * @param {any} service A `NotificationService` instance.
- * @param {{intervalMs?: number, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, principal?: object, onError?: Function, setIntervalImpl?: Function, clearIntervalImpl?: Function}} [options]
+ * @param {{intervalMs?: number, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, principal?: object, onError?: Function, setIntervalImpl?: Function, clearIntervalImpl?: Function, digest?: {flush: (options: {now?: Date, principal?: any}) => Promise<any>}}} [options] Pass `digest` to flush closed digests before every dispatch.
  * @returns {{runOnce: (now?: Date) => Promise<any>, isDispatching: () => boolean, isStarted: () => boolean, start: () => any, stop: () => void}}
  */
 export function createNotificationWorker(service, {
@@ -16,6 +16,7 @@ export function createNotificationWorker(service, {
   logger = noopLogger,
   principal,
   onError,
+  digest,
   setIntervalImpl = setInterval,
   clearIntervalImpl = clearInterval
 } = {}) {
@@ -26,6 +27,15 @@ export function createNotificationWorker(service, {
   let timer;
   let dispatching = false;
 
+  /** A digest problem must not hold back notifications that are already due. */
+  async function flushDigests(now) {
+    try {
+      await digest?.flush({ now, principal });
+    } catch (error) {
+      logger.error?.('Notification digest flush failed', { error: normalizeError(error, 'NOTIFICATION_DIGEST_FAILED') });
+    }
+  }
+
   async function runOnce(now = new Date()) {
     if (dispatching) {
       logger.debug?.('Skipped notification dispatch because a run is still in progress');
@@ -34,6 +44,7 @@ export function createNotificationWorker(service, {
 
     dispatching = true;
     try {
+      await flushDigests(now);
       const summary = await service.dispatchScheduled({ now, principal });
       logger.debug?.('Dispatched scheduled notifications', summary);
       return summary;

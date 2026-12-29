@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { toAccessPolicy } from '../auth/policy.js';
+import { createAuditor } from '../shared/audit.js';
 import { createError } from '../shared/errors.js';
 import { InMemoryProfileStore } from './memory-store.js';
 import { searchProfiles } from './search.js';
@@ -20,15 +21,23 @@ import { assertValidProfile, normalizeProfile } from './validation.js';
  * then pass `{ principal }` to each method. When `profile.restore` or
  * `profile.search` has no requirement of its own, `profile.delete` and
  * `profile.list` are enforced instead so new methods never bypass RBAC.
+ *
+ * With an `audit` sink, every change and every denied call is recorded. Events
+ * name the changed fields, never their values.
  */
 export class ProfileService {
   /**
-   * @param {{store?: ServiceProfileStore, defaults?: Partial<ServiceProfile>, policy?: ProfileAccessPolicy|Record<string, import('../auth/rbac.js').AccessRequirements>, roleRegistry?: object}} [options]
+   * @param {{store?: ServiceProfileStore, defaults?: Partial<ServiceProfile>, policy?: ProfileAccessPolicy|Record<string, import('../auth/rbac.js').AccessRequirements>, roleRegistry?: object, audit?: import('../shared/audit.js').AuditSinkLike}} [options]
    */
-  constructor({ store = new InMemoryProfileStore(), defaults = {}, policy, roleRegistry } = {}) {
+  constructor({ store = new InMemoryProfileStore(), defaults = {}, policy, roleRegistry, audit } = {}) {
     this.store = store;
     this.defaults = defaults;
     this.policy = toAccessPolicy(policy, { roleRegistry });
+    this.auditor = createAuditor(audit);
+  }
+
+  #audited(action, target, { principal } = {}, operation, options) {
+    return this.auditor.run({ action, actor: principal?.id, target }, operation, options);
   }
 
   #enforce(action, { principal } = {}) {
@@ -55,10 +64,12 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile>}
    */
   async create(input, options = {}) {
-    this.#enforce('profile.create', options);
-    const profile = normalizeProfile({ ...input, id: input?.id ?? randomUUID() }, this.defaults);
-    assertValidProfile(profile);
-    return this.store.create(profile);
+    return this.#audited('profile.create', input?.id, options, async () => {
+      this.#enforce('profile.create', options);
+      const profile = normalizeProfile({ ...input, id: input?.id ?? randomUUID() }, this.defaults);
+      assertValidProfile(profile);
+      return this.store.create(profile);
+    }, { describe: (profile) => ({ target: profile?.id }) });
   }
 
   /**
@@ -67,8 +78,10 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile>}
    */
   async get(id, options = {}) {
-    this.#enforce('profile.get', options);
-    return this.#requireProfile(id);
+    return this.#audited('profile.get', id, options, async () => {
+      this.#enforce('profile.get', options);
+      return this.#requireProfile(id);
+    }, { deniedOnly: true });
   }
 
   async #requireProfile(id) {
@@ -86,31 +99,33 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile>}
    */
   async update(id, updates = {}, options = {}) {
-    this.#enforce('profile.update', options);
-    const existing = await this.#requireProfile(id);
-    const { deletedAt: _ignoredDeletedAt, ...changes } = updates ?? {};
-    const merged = {
-      ...existing,
-      ...changes,
-      contact: { ...existing.contact, ...changes.contact },
-      preferences: { ...existing.preferences, ...changes.preferences },
-      metadata: { ...existing.metadata, ...changes.metadata },
-      id
-    };
-    // Status moves into or out of `deleted` carry the same RBAC and
-    // `deletedAt` bookkeeping as softDelete()/restore().
-    const wasDeleted = existing.status === 'deleted';
-    const isDeleted = normalizeProfile(merged, this.defaults).status === 'deleted';
-    if (!wasDeleted && isDeleted) {
-      this.#enforce('profile.delete', options);
-      merged.deletedAt = new Date().toISOString();
-    } else if (wasDeleted && !isDeleted) {
-      this.#enforceWithFallback('profile.restore', 'profile.delete', options);
-      delete merged.deletedAt;
-    }
-    const profile = normalizeProfile(merged, this.defaults);
-    assertValidProfile(profile);
-    return this.store.update(id, profile);
+    return this.#audited('profile.update', id, options, async () => {
+      this.#enforce('profile.update', options);
+      const existing = await this.#requireProfile(id);
+      const { deletedAt: _ignoredDeletedAt, ...changes } = updates ?? {};
+      const merged = {
+        ...existing,
+        ...changes,
+        contact: { ...existing.contact, ...changes.contact },
+        preferences: { ...existing.preferences, ...changes.preferences },
+        metadata: { ...existing.metadata, ...changes.metadata },
+        id
+      };
+      // Status moves into or out of `deleted` carry the same RBAC and
+      // `deletedAt` bookkeeping as softDelete()/restore().
+      const wasDeleted = existing.status === 'deleted';
+      const isDeleted = normalizeProfile(merged, this.defaults).status === 'deleted';
+      if (!wasDeleted && isDeleted) {
+        this.#enforce('profile.delete', options);
+        merged.deletedAt = new Date().toISOString();
+      } else if (wasDeleted && !isDeleted) {
+        this.#enforceWithFallback('profile.restore', 'profile.delete', options);
+        delete merged.deletedAt;
+      }
+      const profile = normalizeProfile(merged, this.defaults);
+      assertValidProfile(profile);
+      return this.store.update(id, profile);
+    }, { describe: () => ({ details: { fields: Object.keys(updates ?? {}) } }) });
   }
 
   /**
@@ -119,12 +134,14 @@ export class ProfileService {
    * @returns {Promise<boolean>}
    */
   async delete(id, options = {}) {
-    this.#enforce('profile.delete', options);
-    const deleted = await this.store.delete(id);
-    if (!deleted) {
-      throw createError('PROFILE_NOT_FOUND', 'Profile was not found', { status: 404, details: { id } });
-    }
-    return true;
+    return this.#audited('profile.delete', id, options, async () => {
+      this.#enforce('profile.delete', options);
+      const deleted = await this.store.delete(id);
+      if (!deleted) {
+        throw createError('PROFILE_NOT_FOUND', 'Profile was not found', { status: 404, details: { id } });
+      }
+      return true;
+    });
   }
 
   /**
@@ -132,8 +149,10 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile[]>}
    */
   async list(options = {}) {
-    this.#enforce('profile.list', options);
-    return this.store.list();
+    return this.#audited('profile.list', undefined, options, async () => {
+      this.#enforce('profile.list', options);
+      return this.store.list();
+    }, { deniedOnly: true });
   }
 
   /**
@@ -146,14 +165,16 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile>}
    */
   async softDelete(id, options = {}) {
-    this.#enforce('profile.delete', options);
-    const existing = await this.#requireProfile(id);
-    if (existing.status === 'deleted') {
-      return existing;
-    }
-    const profile = normalizeProfile({ ...existing, status: 'deleted', deletedAt: new Date().toISOString(), id }, this.defaults);
-    assertValidProfile(profile);
-    return this.store.update(id, profile);
+    return this.#audited('profile.soft-delete', id, options, async () => {
+      this.#enforce('profile.delete', options);
+      const existing = await this.#requireProfile(id);
+      if (existing.status === 'deleted') {
+        return existing;
+      }
+      const profile = normalizeProfile({ ...existing, status: 'deleted', deletedAt: new Date().toISOString(), id }, this.defaults);
+      assertValidProfile(profile);
+      return this.store.update(id, profile);
+    });
   }
 
   /**
@@ -163,18 +184,20 @@ export class ProfileService {
    * @returns {Promise<ServiceProfile>}
    */
   async restore(id, options = {}) {
-    this.#enforceWithFallback('profile.restore', 'profile.delete', options);
-    const existing = await this.#requireProfile(id);
-    if (existing.status !== 'deleted') {
-      throw createError('PROFILE_NOT_DELETED', 'Only soft-deleted profiles can be restored', { status: 409, details: { id } });
-    }
-    const { deletedAt, ...rest } = existing;
-    const profile = normalizeProfile({ ...rest, status: options.status ?? 'active', id }, this.defaults);
-    if (profile.status === 'deleted') {
-      throw createError('PROFILE_VALIDATION_FAILED', 'Profile validation failed', { status: 400, details: [{ field: 'status', message: 'Restored status cannot be deleted' }] });
-    }
-    assertValidProfile(profile);
-    return this.store.update(id, profile);
+    return this.#audited('profile.restore', id, options, async () => {
+      this.#enforceWithFallback('profile.restore', 'profile.delete', options);
+      const existing = await this.#requireProfile(id);
+      if (existing.status !== 'deleted') {
+        throw createError('PROFILE_NOT_DELETED', 'Only soft-deleted profiles can be restored', { status: 409, details: { id } });
+      }
+      const { deletedAt, ...rest } = existing;
+      const profile = normalizeProfile({ ...rest, status: options.status ?? 'active', id }, this.defaults);
+      if (profile.status === 'deleted') {
+        throw createError('PROFILE_VALIDATION_FAILED', 'Profile validation failed', { status: 400, details: [{ field: 'status', message: 'Restored status cannot be deleted' }] });
+      }
+      assertValidProfile(profile);
+      return this.store.update(id, profile);
+    });
   }
 
   /**
@@ -186,10 +209,12 @@ export class ProfileService {
    * @returns {Promise<import('./memory-store.js').ProfileSearchResult>}
    */
   async search({ principal, ...criteria } = {}) {
-    this.#enforceWithFallback('profile.search', 'profile.list', { principal });
-    if (typeof this.store.search === 'function') {
-      return this.store.search(criteria);
-    }
-    return searchProfiles(await this.store.list(), criteria);
+    return this.#audited('profile.search', undefined, { principal }, async () => {
+      this.#enforceWithFallback('profile.search', 'profile.list', { principal });
+      if (typeof this.store.search === 'function') {
+        return this.store.search(criteria);
+      }
+      return searchProfiles(await this.store.list(), criteria);
+    }, { deniedOnly: true });
   }
 }
