@@ -110,6 +110,14 @@ Copy `.env.example` and set values in each app environment.
 | `PLATFORM_DEFAULT_FROM_EMAIL` | No | Default email sender for provider adapters. |
 | `PLATFORM_DEFAULT_SMS_SENDER` | No | Default SMS sender for provider adapters. |
 | `PLATFORM_DEFAULT_PUSH_SENDER` | No | Default push sender for provider adapters. |
+| `PLATFORM_ENV` | No | Environment name read by `loadConfig()` and chaos helpers; takes precedence over `NODE_ENV`, even when empty. Set it to `production` or `prod` on production hosts, or leave it unset so `NODE_ENV` applies. |
+| `NODE_ENV` | No | Fallback environment name; `loadConfig()` defaults to `development`. Chaos refuses to arm when the name is `production` or `prod`, unless `allowInProduction` is set. |
+| `PLATFORM_OPS_HOST` | No | Ops server bind address, defaults to `0.0.0.0` (all IPv4 interfaces); do not expose it publicly. |
+| `PLATFORM_OPS_PORT` | No | Ops server port for probes and `/metrics`, defaults to `9090`. |
+| `PLATFORM_CHAOS_ENABLED` | No | Set to `true` to enable experiments through `chaosFromEnv()`; off by default. |
+| `PLATFORM_CHAOS_FAILURE_RATE` | No | Fraction of calls to fail, 0 to 1, defaults to 0. |
+| `PLATFORM_CHAOS_LATENCY_RATE` | No | Fraction of calls to delay, 0 to 1, defaults to 0. |
+| `PLATFORM_CHAOS_LATENCY_MS` | No | Injected delay in milliseconds, defaults to 250. |
 
 ## Usage snippets
 
@@ -516,7 +524,7 @@ npm test           # unit and example tests
 npm run build      # syntax checks across src, tests, examples, scripts
 npm run check      # build + test (run this before opening a pull request)
 npm run test:coverage  # tests with Node's experimental coverage report
-npm run audit          # production dependency audit (high severity and above)
+npm run audit          # all dependency audit (high severity and above)
 ```
 
 `npm run build` performs syntax checks across source, tests, examples, and scripts.
@@ -539,7 +547,7 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 - The package has **no runtime dependencies**, so there is no transitive runtime supply-chain
   surface to patch. Its only dev dependency is `typescript`, which generates the type declarations.
   A committed `package-lock.json` keeps installs reproducible, and
-  `npm audit --omit=dev --audit-level=high` runs in CI and reports no advisories.
+  `npm audit --audit-level=high` checks the complete dependency tree in CI.
 - `engines.node` is `>=22`; CI verifies Node 22, 24, and 26, and runs the dependency audit on Node 26.
 - Dependabot watches npm and GitHub Actions weekly, and all workflows pin the latest stable major
   versions of the actions they use.
@@ -548,13 +556,30 @@ Every `exports` subpath has a matching `types` entry, so `import { verifyToken }
 
 | Control | Where | Trigger |
 | --- | --- | --- |
-| Tests + syntax checks on Node 22/24/26 | `.github/workflows/ci.yml` | push, pull request, manual |
-| Production dependency audit | `.github/workflows/ci.yml` | push, pull request, manual |
+| Tests + syntax checks on Node 22/24/26 | `.github/workflows/ci.yml` | push to `main`, pull request targeting `main`, manual |
+| Full dependency audit (including development tools) | `.github/workflows/ci.yml` | push to `main`, pull request targeting `main`, manual |
 | CodeQL analysis | GitHub code scanning default setup | push, pull request, weekly |
 | Dependency version updates | `.github/dependabot.yml` | weekly |
 | Documentation site deploy | `.github/workflows/pages.yml` | push to `main` touching `docs/` |
 
 Workflows declare least-privilege `permissions` and check out without persisting credentials.
+
+### Enterprise readiness checklist
+
+| Checklist item | Status | Scope and notes |
+| --- | --- | --- |
+| Dependencies current, locked, and audited | Complete | The lockfile pins the dependency tree; the current TypeScript dev dependency is the latest published version; CI audits production and development dependencies. |
+| CI build, lint, and tests on every PR | Partial | CI runs syntax checks, tests, and declaration checks on PRs targeting `main`; other target branches are not covered. No separate linter is configured. |
+| Core-path coverage; no failing or skipped tests | Complete | Current run: 142 passing tests, 0 skipped, and 89.92% line coverage from `npm run test:coverage`. No repository-wide coverage threshold is configured. |
+| Secrets in code/history; environment secret storage | Consumer/owner-managed | `.env` files are ignored except `.env.example`; production secrets must come from each consumer's secret store. A complete Git-history scan and hosted secret-alert review are not part of this package's CI. |
+| Authentication, authorization, input validation, dependency/code scanning | Complete for library controls | The library tests its authn/authz and validation paths; CI audits dependencies and GitHub CodeQL default setup is documented. Hosted alert state is managed in GitHub settings. |
+| Logging, metrics, health checks, and error tracking | Partial by design | Structured logger hooks, bounded metrics, health probes, graceful shutdown, and structured errors are provided. Wiring dashboards/error tracking is consumer-owned; provider-specific error tracking is N/A for a library. |
+| Development/stage/production configuration | Complete for library configuration | Environment variables and defaults are documented; deployment environment separation and secret injection belong to consuming applications. |
+| Setup, architecture, deployment docs, contribution guide, license, security policy | Complete | Setup, architecture, configuration, integration guidance, `CONTRIBUTING.md`, `LICENSE`, and `SECURITY.md` are present. Deployable service instructions/manifests are N/A because this repository publishes a library, not a service. |
+| Versioning, changelog, reproducible builds | Complete / N/A | Semantic versioning and tagging are documented; releases use GitHub-generated release notes instead of a separate changelog file. `package-lock.json` plus `npm ci` pins installs; the library ships source rather than compiled artifacts. |
+| Timeouts, retries, graceful shutdown, load sanity check | Complete / N/A | Reusable timeout/retry and shutdown primitives are provided. A production load test is N/A here because there is no deployable service or representative workload; consuming applications should load-test their integrations. |
+
+Repository settings and downstream deployment responsibilities remain outside this source tree. In particular, hosted code/secret-scanning alert state could not be verified through the GitHub API during this review.
 
 ### Hardening built into the modules
 

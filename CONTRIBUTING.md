@@ -41,3 +41,5 @@ npm run check   # build + test
 1. Update the version in `package.json` following semantic versioning.
 2. Confirm CI (tests, CodeQL) is green on `main`.
 3. Tag the release; GitHub Pages is published from `docs/` automatically.
+4. Create a GitHub Release for the tag and use **Generate release notes**; these
+   notes are the changelog. Add any migration note there.
