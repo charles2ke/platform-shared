@@ -509,6 +509,14 @@ const store = new CachedProfileStore({ store: mongoProfiles, cache });</code></p
       <tr><td><code>PLATFORM_DEFAULT_FROM_EMAIL</code></td><td>No</td><td>Default email sender for provider adapters.</td></tr>
       <tr><td><code>PLATFORM_DEFAULT_SMS_SENDER</code></td><td>No</td><td>Default SMS sender for provider adapters.</td></tr>
       <tr><td><code>PLATFORM_DEFAULT_PUSH_SENDER</code></td><td>No</td><td>Default push sender for provider adapters.</td></tr>
+      <tr><td><code>PLATFORM_ENV</code></td><td>No</td><td>Environment name read by <code>loadConfig()</code> and chaos helpers; takes precedence over <code>NODE_ENV</code>.</td></tr>
+      <tr><td><code>NODE_ENV</code></td><td>No</td><td>Fallback environment name; <code>loadConfig()</code> defaults to <code>development</code>. Chaos refuses to arm when the name is <code>production</code> or <code>prod</code>, unless <code>allowInProduction</code> is set.</td></tr>
+      <tr><td><code>PLATFORM_OPS_HOST</code></td><td>No</td><td>Ops server bind address, defaults to <code>0.0.0.0</code> (all IPv4 interfaces); do not expose it publicly.</td></tr>
+      <tr><td><code>PLATFORM_OPS_PORT</code></td><td>No</td><td>Ops server port for probes and <code>/metrics</code>, defaults to <code>9090</code>.</td></tr>
+      <tr><td><code>PLATFORM_CHAOS_ENABLED</code></td><td>No</td><td>Set to <code>true</code> to enable experiments through <code>chaosFromEnv()</code>; off by default.</td></tr>
+      <tr><td><code>PLATFORM_CHAOS_FAILURE_RATE</code></td><td>No</td><td>Fraction of calls to fail, 0 to 1, defaults to 0.</td></tr>
+      <tr><td><code>PLATFORM_CHAOS_LATENCY_RATE</code></td><td>No</td><td>Fraction of calls to delay, 0 to 1, defaults to 0.</td></tr>
+      <tr><td><code>PLATFORM_CHAOS_LATENCY_MS</code></td><td>No</td><td>Injected delay in milliseconds, defaults to 250.</td></tr>
     </tbody>
   </table>
 </section>

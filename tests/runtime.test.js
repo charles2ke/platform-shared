@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import test from 'node:test';
 import { loadConfig, requireJwtSecret } from '../src/shared/config.js';
 import {
@@ -246,6 +246,63 @@ test('ops server exposes probes and metrics and closes cleanly', async () => {
     const closed = once(ops.server, 'close');
     await ops.close();
     await closed;
+  }
+});
+
+test('ops server maps startup, readiness, and metrics failures to 503 and 500', async () => {
+  const health = createHealthRegistry({ cacheMs: 0 });
+  health.register('database', () => false);
+  const metrics = { render: () => { throw new Error('render failed'); } };
+  const ops = createOpsServer({ health, metrics, port: 0, host: '127.0.0.1' });
+  await ops.start();
+  const baseUrl = `http://127.0.0.1:${ops.server.address().port}`;
+
+  try {
+    const startup = await fetch(`${baseUrl}/startupz`);
+    assert.equal(startup.status, 503);
+    assert.deepEqual(await startup.json(), { status: 'starting' });
+
+    health.markStarted();
+    const failed = await fetch(`${baseUrl}/readyz`);
+    assert.equal(failed.status, 503);
+    const failedBody = await failed.json();
+    assert.equal(failedBody.status, 'unready');
+    assert.equal(failedBody.checks[0].status, 'fail');
+
+    health.beginDraining();
+    const draining = await fetch(`${baseUrl}/readyz`);
+    assert.equal(draining.status, 503);
+    assert.deepEqual(await draining.json(), { status: 'draining', checks: [] });
+
+    const scrape = await fetch(`${baseUrl}/metrics`);
+    assert.equal(scrape.status, 500);
+    assert.deepEqual(await scrape.json(), { error: { code: 'METRICS_RENDER_FAILED', status: 500 } });
+  } finally {
+    await ops.close();
+  }
+});
+
+test('graceful shutdown exits 0 or 1 on signals and removes listeners', async () => {
+  for (const { hookMs, outcome, code } of [
+    { hookMs: 0, outcome: 'closed', code: 0 },
+    { hookMs: 100, outcome: 'timeout', code: 1 }
+  ]) {
+    const processRef = new EventEmitter();
+    let exit;
+    const exited = new Promise((resolve) => { exit = resolve; });
+    const shutdown = createGracefulShutdown({ gracePeriodMs: 20, processRef, exit });
+    // The hook's ref'd timer keeps the event loop alive past the unref'd deadline.
+    shutdown.onShutdown('slow', () => new Promise((resolve) => setTimeout(resolve, hookMs)));
+    shutdown.listen();
+    assert.equal(processRef.listenerCount('SIGTERM'), 1);
+    assert.equal(processRef.listenerCount('SIGINT'), 1);
+
+    processRef.emit('SIGTERM');
+
+    assert.equal(await exited, code);
+    assert.equal(await shutdown.shutdown(), outcome);
+    assert.equal(processRef.listenerCount('SIGTERM'), 0);
+    assert.equal(processRef.listenerCount('SIGINT'), 0);
   }
 });
 

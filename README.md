@@ -110,6 +110,14 @@ Copy `.env.example` and set values in each app environment.
 | `PLATFORM_DEFAULT_FROM_EMAIL` | No | Default email sender for provider adapters. |
 | `PLATFORM_DEFAULT_SMS_SENDER` | No | Default SMS sender for provider adapters. |
 | `PLATFORM_DEFAULT_PUSH_SENDER` | No | Default push sender for provider adapters. |
+| `PLATFORM_ENV` | No | Environment name read by `loadConfig()` and chaos helpers; takes precedence over `NODE_ENV`. |
+| `NODE_ENV` | No | Fallback environment name; `loadConfig()` defaults to `development`. Chaos refuses to arm when the name is `production` or `prod`, unless `allowInProduction` is set. |
+| `PLATFORM_OPS_HOST` | No | Ops server bind address, defaults to `0.0.0.0` (all IPv4 interfaces); do not expose it publicly. |
+| `PLATFORM_OPS_PORT` | No | Ops server port for probes and `/metrics`, defaults to `9090`. |
+| `PLATFORM_CHAOS_ENABLED` | No | Set to `true` to enable experiments through `chaosFromEnv()`; off by default. |
+| `PLATFORM_CHAOS_FAILURE_RATE` | No | Fraction of calls to fail, 0 to 1, defaults to 0. |
+| `PLATFORM_CHAOS_LATENCY_RATE` | No | Fraction of calls to delay, 0 to 1, defaults to 0. |
+| `PLATFORM_CHAOS_LATENCY_MS` | No | Injected delay in milliseconds, defaults to 250. |
 
 ## Usage snippets
 
@@ -562,7 +570,7 @@ Workflows declare least-privilege `permissions` and check out without persisting
 | --- | --- | --- |
 | Dependencies current, locked, and audited | Complete | The lockfile pins the dependency tree; the current TypeScript dev dependency is the latest published version; CI audits production and development dependencies. |
 | CI build, lint, and tests on every PR | Complete / N/A | CI runs syntax checks, tests, and declaration checks on every PR. A separate linter is N/A: this dependency-free JavaScript package has no lint tool or lint configuration. |
-| Core-path coverage; no failing or skipped tests | Complete | Current run: 139 passing tests, 0 skipped, and 88.73% line coverage from `npm run test:coverage`. No repository-wide coverage threshold is configured. |
+| Core-path coverage; no failing or skipped tests | Complete | Current run: 141 passing tests, 0 skipped, and 88.97% line coverage from `npm run test:coverage`. No repository-wide coverage threshold is configured. |
 | Secrets in code/history; environment secret storage | Consumer/owner-managed | `.env` files are ignored except `.env.example`; production secrets must come from each consumer's secret store. A complete Git-history scan and hosted secret-alert review are not part of this package's CI. |
 | Authentication, authorization, input validation, dependency/code scanning | Complete for library controls | The library tests its authn/authz and validation paths; CI audits dependencies and GitHub CodeQL default setup is documented. Hosted alert state is managed in GitHub settings. |
 | Logging, metrics, health checks, and error tracking | Partial by design | Structured logger hooks, bounded metrics, health probes, graceful shutdown, and structured errors are provided. Wiring dashboards/error tracking is consumer-owned; provider-specific error tracking is N/A for a library. |
