@@ -1,5 +1,7 @@
 # platform-shared
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 Shared platform foundations for authentication, profiles, and notifications across `social`, `travel`, `workout`, and `basa`.
 
 Documentation site: <https://charles2ke.github.io/platform-shared/> (published from `docs/`).
