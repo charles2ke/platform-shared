@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   CHANNELS,
+  InMemoryNotificationScheduler,
   MockChannelAdapter,
   NotificationService
 } from '../src/notifications/index.js';
@@ -147,4 +148,55 @@ test('failed handoff requeues a narrowed entry in a non-leasing injected schedul
   assert.equal(requeues.length, 1);
   assert.deepEqual(requeues[0].notification.channels, [CHANNELS.EMAIL, CHANNELS.PUSH]);
   assert.equal(requeues[0].leaseId, undefined);
+});
+
+test('requeue recovery keeps only outstanding channels after partial delivery', async () => {
+  class FailingOnceScheduler extends InMemoryNotificationScheduler {
+    calls = [];
+
+    async requeue(notification, scheduledFor, attempts) {
+      this.calls.push(notification.channels);
+      if (this.calls.length === 1) throw new Error('scheduler unavailable');
+      return super.requeue(notification, scheduledFor, attempts);
+    }
+  }
+  const scheduler = new FailingOnceScheduler();
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const push = new MockChannelAdapter({ channel: CHANNELS.PUSH, fail: true });
+  let smsAttempts = 0;
+  const records = [];
+  const service = new NotificationService({
+    scheduler,
+    adapters: {
+      email,
+      push,
+      sms: { send: async () => {
+        smsAttempts++;
+        throw createError('SMS_PERMANENT', 'sms rejected', { details: { retryable: false } });
+      } }
+    },
+    deadLetterStore: { add: async (record) => records.push(record) },
+    skipPermanentFailures: true,
+    maxScheduleAttempts: 3,
+    retryDelayMs: 1_000
+  });
+  const now = new Date('2026-01-01T00:00:00Z');
+  await service.schedule({
+    id: 'requeue-recovery',
+    channels: [CHANNELS.EMAIL, CHANNELS.PUSH, CHANNELS.SMS],
+    body: 'Hello'
+  }, now);
+
+  const first = await service.dispatchScheduled({ now });
+  assert.equal(first.retried, 1);
+  assert.deepEqual(scheduler.calls, [[CHANNELS.PUSH], [CHANNELS.PUSH]]);
+  assert.deepEqual(records.map(({ channels }) => channels), [[CHANNELS.SMS]]);
+  assert.deepEqual((await scheduler.list())[0].notification.channels, [CHANNELS.PUSH]);
+
+  push.fail = false;
+  await service.dispatchScheduled({ now: new Date(now.getTime() + 1_000) });
+  assert.equal(email.deliveries.length, 1);
+  assert.equal(smsAttempts, 1);
+  assert.equal(push.deliveries.length, 1);
+  assert.equal(await scheduler.countPending(), 0);
 });

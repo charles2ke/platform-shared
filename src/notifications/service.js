@@ -403,7 +403,7 @@ export class NotificationService {
           this.logger.warn('Scheduled notification delivery failed', { notificationId: entry.notification.id, error: normalized });
           let retry;
           try {
-            retry = await this.#queueRetry(entry, retryEntries, nowDate);
+            retry = await this.#queueRetry(retainedEntry, retryEntries, nowDate);
           } catch (retryError) {
             if (normalizeError(retryError).code !== 'NOTIFICATION_DEAD_LETTER_FAILED') {
               throw retryError;
