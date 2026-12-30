@@ -479,10 +479,10 @@ test('secure accounts password reset rejects a concurrent password CAS winner', 
   const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
   const concurrentHash = await hashPassword('concurrent password', { cost: 2 ** 10 });
   class ResetRaceStore extends InMemoryAccountStore {
-    async updatePasswordHash(id, expectedHash, passwordHash) {
+    async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
       const current = await this.findById(id);
       await this.upsert({ ...current, passwordHash: concurrentHash });
-      return super.updatePasswordHash(id, expectedHash, passwordHash);
+      return super.updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash);
     }
   }
   const accountStore = new ResetRaceStore();

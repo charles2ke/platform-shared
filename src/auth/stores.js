@@ -24,6 +24,11 @@ export class AccountStore {
     return notImplemented('updatePasswordHash');
   }
 
+  /** @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
+    return notImplemented('updatePasswordHashForEmail');
+  }
+
   /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
   async updateEmailVerified(id, expectedEmail, emailVerified) {
     return notImplemented('updateEmailVerified');
@@ -80,6 +85,17 @@ export class InMemoryAccountStore extends AccountStore {
   async updatePasswordHash(id, expectedHash, passwordHash) {
     const account = this.#accounts.get(id);
     if (!account || account.passwordHash !== expectedHash) {
+      return false;
+    }
+    account.passwordHash = passwordHash;
+    return true;
+  }
+
+  /** @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
+    const account = this.#accounts.get(id);
+    if (typeof expectedEmail !== 'string' || typeof expectedHash !== 'string'
+      || !account || account.email !== expectedEmail || account.passwordHash !== expectedHash) {
       return false;
     }
     account.passwordHash = passwordHash;

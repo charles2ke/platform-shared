@@ -48,7 +48,7 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 
   /**
    * @param {{store: import('../shared/record-store.js').RecordStore, refreshMs?: number, retentionSeconds?: number, clockSkewMs?: number, clockToleranceSeconds?: number, logger?: {warn?: Function}, now?: () => number}} options
-   *   `retentionSeconds` must be at least the longest refresh-token lifetime (default 90 days).
+   *   `retentionSeconds` must be at least the longest access- or refresh-token lifetime (default 90 days).
    *   `clockSkewMs` is how far apart the clocks of instances may be.
    *   `clockToleranceSeconds` must be at least the largest tolerance passed to `verifyToken()`.
    */
@@ -57,10 +57,22 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     if (!Number.isFinite(clockToleranceSeconds) || clockToleranceSeconds < 0) {
       throw createError('AUTH_INVALID_CLOCK_TOLERANCE', 'clockToleranceSeconds must be a finite, non-negative number', { status: 400 });
     }
+    if (!Number.isSafeInteger(refreshMs) || refreshMs < 1 || refreshMs > 2_147_483_647
+      || !Number.isFinite(retentionSeconds) || retentionSeconds <= 0
+      || !Number.isFinite(clockSkewMs) || clockSkewMs < 0) {
+      throw createError('AUTH_INVALID_REVOCATION_TIMING', 'Invalid shared revocation timing configuration', { status: 400 });
+    }
+    const retentionMs = retentionSeconds * 1000;
+    const overlapMs = clockSkewMs + refreshMs + clockToleranceSeconds * 1000;
+    if (retentionMs === 0
+      || !Number.isFinite(retentionMs) || !Number.isFinite(overlapMs)
+      || retentionMs + overlapMs > 8_640_000_000_000_000) {
+      throw createError('AUTH_INVALID_REVOCATION_TIMING', 'Invalid shared revocation timing configuration', { status: 400 });
+    }
     this.#store = assertRecordStore(store);
     this.#refreshMs = refreshMs;
-    this.#retentionMs = retentionSeconds * 1000;
-    this.#overlapMs = clockSkewMs + refreshMs + clockToleranceSeconds * 1000;
+    this.#retentionMs = retentionMs;
+    this.#overlapMs = overlapMs;
     this.#logger = logger;
     this.#now = now;
   }
@@ -99,10 +111,14 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 
   /** @param {string} sessionId @param {{expiresAt?: number}} [options] */
   revokeSession(sessionId, options) {
-    super.revokeSession(sessionId, options);
+    super.revokeSession(sessionId);
     const key = `revocation:session:${hashKey(sessionId)}`;
-    // Kept for the full retention: a later rotation may outlive `expiresAt`.
-    this.#save(key, () => this.#store.insert(key, { type: 'session', id: sessionId }, this.#options()));
+    // A later rotation may outlive the caller's expiresAt.
+    this.#save(key, () => updateRecord(this.#store, key, (record) => {
+      const expiresAt = this.#now() + this.#retentionMs + this.#overlapMs;
+      if (record && (record.expiresAt === undefined || record.expiresAt >= expiresAt)) return undefined;
+      return { value: { type: 'session', id: sessionId }, ...this.#options(expiresAt) };
+    }));
     return sessionId;
   }
 
@@ -111,9 +127,18 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     const cutoff = super.revokeSubject(subject, options);
     const key = `revocation:subject:${hashKey(subject)}`;
     // One slot per cutoff, so a queued later cutoff is never replaced by an earlier one.
-    this.#save(`${key}:${cutoff}`, () => updateRecord(this.#store, key, (record) => (record?.value.cutoff >= cutoff
-      ? undefined
-      : { value: { type: 'subject', id: subject, cutoff }, ...this.#options() })));
+    this.#save(`${key}:${cutoff}`, () => updateRecord(this.#store, key, (record) => {
+      const latestCutoff = Math.max(record?.value.cutoff ?? cutoff, cutoff);
+      const expiresAt = Math.max(this.#now(), latestCutoff * 1000) + this.#retentionMs + this.#overlapMs;
+      if (record && record.value.cutoff >= cutoff
+        && (record.expiresAt === undefined || record.expiresAt >= expiresAt)) return undefined;
+      return {
+        value: { type: 'subject', id: subject, cutoff: latestCutoff },
+        group: GROUP,
+        order: this.#now(),
+        expiresAt: record && record.expiresAt === undefined ? undefined : Math.max(record?.expiresAt ?? 0, expiresAt)
+      };
+    }));
     return cutoff;
   }
 

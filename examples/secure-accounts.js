@@ -17,6 +17,9 @@ const ROLES = createRoleRegistry({ member: ['profile:read'] });
  * `emailVerified` only when both `id` and `email` still match the supplied
  * snapshot and return whether the update won. Do not use `upsert` as a fallback:
  * replacing an account could overwrite a concurrent password or profile update.
+ * Password resets also require `updatePasswordHashForEmail(id, expectedEmail,
+ * expectedHash, passwordHash)`, atomically changing only the hash when both
+ * the original email and hash still match.
  *
  * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: import('../src/auth/stores.js').AccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, clockToleranceSeconds?: number, appUrl?: string, now?: () => number}} options
  *
@@ -64,19 +67,25 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
 
   const readRefreshToken = (token) => verifyToken(token, { ...tokenOptions, expectedUse: 'refresh' });
   const readAccessToken = (token) => verifyToken(token, { ...tokenOptions, expectedUse: 'access' });
-  const startSession = async (account, { methods, mfa, device }) => {
+  const requireVerifiedAccount = (account) => {
     if (!account) {
       throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
     }
-    const sameAccount = (current) => current
-      && current.passwordHash === account.passwordHash
-      && current.email === account.email
-      && current.emailVerified === account.emailVerified
-      && JSON.stringify(current.roles) === JSON.stringify(account.roles);
+    if (account.emailVerified !== true) {
+      throw createError('AUTH_EMAIL_NOT_VERIFIED', 'Confirm your email address first', { status: 403 });
+    }
+  };
+  const sameAccount = (account, current) => current
+    && current.passwordHash === account.passwordHash
+    && current.email === account.email
+    && current.emailVerified === true
+    && JSON.stringify(current.roles) === JSON.stringify(account.roles);
+  const startSession = async (account, { methods, mfa, device }) => {
+    requireVerifiedAccount(account);
     const tokens = issueTokenPair({ subject: account.id, roles: account.roles, claims: createAuthenticationClaims({ methods, mfa }), ...tokenOptions });
     await sessions.track(readRefreshToken(tokens.refreshToken), { accessPayload: readAccessToken(tokens.accessToken), device });
     const currentAccount = await accountStore.findById(account.id);
-    if (!sameAccount(currentAccount)) {
+    if (!sameAccount(account, currentAccount)) {
       await sessions.revoke({ subject: account.id, sessionId: tokens.sessionId });
       throw createError('AUTH_ACCOUNT_CHANGED', 'The account changed while sign-in was completing', { status: 409 });
     }
@@ -157,9 +166,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
         throw createError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect', { status: 401 });
       }
       await throttle.recordSuccess(key, attempt);
-      if (!account.emailVerified) {
-        throw createError('AUTH_EMAIL_NOT_VERIFIED', 'Confirm your email address first', { status: 403 });
-      }
+      requireVerifiedAccount(account);
       if ((await totp.status({ subject: account.id })).enrolled) {
         return { mfaChallenge: (await oneTimeTokens.issue({ purpose: MFA_CHALLENGE, subject: account.id, data: { passwordHash: account.passwordHash } })).token };
       }
@@ -172,6 +179,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       if (!account || account.passwordHash !== data?.passwordHash) {
         throw createError('AUTH_ACCOUNT_CHANGED', 'The account changed while sign-in was pending', { status: 409 });
       }
+      requireVerifiedAccount(account);
       const { method } = recoveryCode === undefined
         ? await totp.verify({ subject, code })
         : await totp.verifyRecoveryCode({ subject, code: recoveryCode });
@@ -199,7 +207,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     requestPasswordReset: async (email) => {
       const account = await accountStore.findByEmail(email);
       if (account) {
-        const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id, data: { passwordHash: account.passwordHash } });
+        const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id, data: { email: account.email, passwordHash: account.passwordHash } });
         try {
           await sendSecurityEmail(account, 'Reset your password', `${appUrl}/reset#${token}`);
         } catch (error) {
@@ -214,12 +222,13 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
         if (!account) {
           throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
         }
-        if (account.passwordHash !== data?.passwordHash) {
-          throw createError('AUTH_PASSWORD_RESET_STALE', 'The password changed after this reset link was issued', { status: 409 });
+        if (typeof data?.email !== 'string' || typeof data?.passwordHash !== 'string'
+          || account.email !== data.email || account.passwordHash !== data.passwordHash) {
+          throw createError('AUTH_PASSWORD_RESET_STALE', 'The account changed after this reset link was issued', { status: 409 });
         }
         const passwordHash = await hashPassword(password, passwordOptions);
-        if (!(await accountStore.updatePasswordHash(subject, data.passwordHash, passwordHash))) {
-          throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The password changed while the reset was being processed', { status: 409 });
+        if (!(await accountStore.updatePasswordHashForEmail(subject, data.email, data.passwordHash, passwordHash))) {
+          throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The account changed while the reset was being processed', { status: 409 });
         }
         await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject });
         await oneTimeTokens.revoke({ purpose: MFA_CHALLENGE, subject });

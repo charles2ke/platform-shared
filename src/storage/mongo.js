@@ -294,6 +294,17 @@ export class MongoAccountStore extends AccountStore {
     return result.matchedCount === 1;
   }
 
+  /** @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
+    assertSafeId(id);
+    if (typeof expectedEmail !== 'string' || typeof expectedHash !== 'string') return false;
+    const result = await this.#policy.execute(() => this.#collection.updateOne(
+      { id, email: expectedEmail, passwordHash: expectedHash },
+      { $set: { passwordHash, updatedAt: new Date().toISOString() } }
+    ));
+    return result.matchedCount === 1;
+  }
+
   /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
   async updateEmailVerified(id, expectedEmail, emailVerified) {
     assertSafeId(id);
