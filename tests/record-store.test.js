@@ -6,6 +6,7 @@ import {
   hashKey,
   InMemoryAuditSink,
   InMemoryRecordStore,
+  iterateRecords,
   RecordStore,
   updateRecord
 } from '../src/shared/index.js';
@@ -51,6 +52,21 @@ test('in-memory records can be pruned and are isolated from callers', async () =
   assert.deepEqual((await store.get('a')).value, { list: [1] });
   time = 10;
   assert.equal(store.prune(), 1);
+});
+
+test('record iteration continues after non-final short pages', async () => {
+  const store = new InMemoryRecordStore();
+  for (let index = 0; index < 5; index += 1) {
+    await store.insert(`record-${index}`, index, { group: 'short-pages', order: index });
+  }
+  const list = store.list.bind(store);
+  store.list = (query) => list({ ...query, limit: Math.min(query.limit, 1) });
+
+  const records = [];
+  for await (const { key } of iterateRecords(store, { group: 'short-pages', limit: 3 })) {
+    records.push(key);
+  }
+  assert.deepEqual(records, Array.from({ length: 5 }, (_, index) => `record-${index}`));
 });
 
 test('auditor records outcomes, redacts details and survives a failing sink', async () => {

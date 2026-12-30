@@ -328,9 +328,11 @@ export class NotificationService {
     const retryEntries = [];
 
     for (const entry of dueEntries) {
+      let delivery;
+      let deadLetterFailure = false;
       try {
         const preferences = await this.#preferencesFor(entry.notification);
-        const delivery = await this.#deliver(entry.notification, undefined, preferences);
+        delivery = await this.#deliver(entry.notification, undefined, preferences);
         const permanentlyFailed = this.skipPermanentFailures ? permanentlyFailedChannelsOf(delivery) : [];
         const failedChannels = failedChannelsOf(delivery).filter((channel) => !permanentlyFailed.includes(channel));
         const needsRetry = failedChannels.length > 0
@@ -354,22 +356,49 @@ export class NotificationService {
         });
       } catch (error) {
         const normalized = normalizeError(error, 'NOTIFICATION_DELIVERY_FAILED');
-        this.logger.warn('Scheduled notification delivery failed', { notificationId: entry.notification.id, error: normalized });
-        const retry = await this.#queueRetry(entry, retryEntries, nowDate);
-        results.push({
-          notificationId: entry.notification.id,
-          scheduledFor: entry.scheduledFor,
-          attempts: (entry.attempts ?? 0) + 1,
-          retryScheduledFor: retry?.scheduledFor,
-          deadLettered: retry === undefined,
-          delivery: {
+        if (normalized.code === 'NOTIFICATION_DEAD_LETTER_FAILED') {
+          deadLetterFailure = true;
+          results.push({
             notificationId: entry.notification.id,
-            status: DELIVERY_STATUS.FAILED,
-            deliveries: [{ status: DELIVERY_STATUS.FAILED, error: normalized.toJSON().error }]
+            scheduledFor: entry.scheduledFor,
+            attempts: (entry.attempts ?? 0) + 1,
+            deadLettered: false,
+            delivery: delivery ?? {
+              notificationId: entry.notification.id,
+              status: DELIVERY_STATUS.FAILED,
+              deliveries: [{ status: DELIVERY_STATUS.FAILED, error: normalized.toJSON().error }]
+            }
+          });
+        } else {
+          this.logger.warn('Scheduled notification delivery failed', { notificationId: entry.notification.id, error: normalized });
+          let retry;
+          try {
+            retry = await this.#queueRetry(entry, retryEntries, nowDate);
+          } catch (retryError) {
+            if (normalizeError(retryError).code !== 'NOTIFICATION_DEAD_LETTER_FAILED') {
+              throw retryError;
+            }
+            deadLetterFailure = true;
           }
-        });
+          results.push({
+            notificationId: entry.notification.id,
+            scheduledFor: entry.scheduledFor,
+            attempts: (entry.attempts ?? 0) + 1,
+            retryScheduledFor: retry?.scheduledFor,
+            deadLettered: !deadLetterFailure && retry === undefined,
+            delivery: {
+              notificationId: entry.notification.id,
+              status: DELIVERY_STATUS.FAILED,
+              deliveries: [{ status: DELIVERY_STATUS.FAILED, error: normalized.toJSON().error }]
+            }
+          });
+        }
       }
-      await this.#acknowledge(entry);
+      if (deadLetterFailure && !this.scheduler) {
+        retryEntries.push(entry);
+      } else if (!deadLetterFailure) {
+        await this.#acknowledge(entry);
+      }
       this.auditor.record({
         ...auditInput('notification.deliver', entry.notification.id, { principal }),
         ...describeDelivery(results.at(-1).delivery)
@@ -441,7 +470,10 @@ export class NotificationService {
   async #queueRetry(entry, retryEntries, nowDate, failedChannels = []) {
     const retryEntry = this.#buildRetryEntry(entry, nowDate, failedChannels);
     if (!retryEntry) {
-      await this.#deadLetter(entry, 'retry-limit-reached', failedChannels);
+      const narrowEntry = failedChannels.length > 0
+        ? { ...entry, notification: retryNotification(entry.notification, failedChannels) }
+        : entry;
+      await this.#deadLetter(narrowEntry, 'retry-limit-reached', failedChannels);
       return undefined;
     }
 
@@ -459,7 +491,10 @@ export class NotificationService {
     this.logger.warn('Scheduled notification retry skipped because injected scheduler does not implement requeue()', {
       notificationId: entry.notification?.id
     });
-    await this.#deadLetter(entry, 'scheduler-requeue-unsupported', failedChannels);
+    const narrowEntry = failedChannels.length > 0
+      ? { ...entry, notification: retryNotification(entry.notification, failedChannels) }
+      : entry;
+    await this.#deadLetter(narrowEntry, 'scheduler-requeue-unsupported', failedChannels);
     return undefined;
   }
 
@@ -476,10 +511,16 @@ export class NotificationService {
       try {
         await this.deadLetterStore.add(record);
       } catch (error) {
+        const normalized = createError('NOTIFICATION_DEAD_LETTER_FAILED', 'Notification dead-letter store failed', {
+          status: 503,
+          details: { originalCode: normalizeError(error).code },
+          cause: error
+        });
         this.logger.warn('Notification dead-letter store failed', {
           notificationId: entry.notification?.id,
-          error: normalizeError(error, 'NOTIFICATION_DEAD_LETTER_FAILED')
+          error: normalized
         });
+        throw normalized;
       }
     }
 

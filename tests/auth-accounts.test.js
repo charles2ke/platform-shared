@@ -235,6 +235,71 @@ test('shared revocation reaches other instances and survives store failures', as
   assert.ok(b.lastRefreshedAt > 0);
 });
 
+test('shared revocation keeps token claims through verifier clock tolerance', async () => {
+  let time = 1_700_000_000_000;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const revocationStore = new SharedTokenRevocationStore({
+    store,
+    now,
+    refreshMs: 1_000,
+    clockSkewMs: 0,
+    clockToleranceSeconds: 10
+  });
+  const token = issueToken({ subject: 'u1', secret, ttlSeconds: 1, now: new Date(time) });
+  const payload = verifyToken(token, { secret, now: new Date(time) });
+  revocationStore.revokeToken(payload);
+  await revocationStore.flush();
+  const [record] = await store.list({ group: 'revocation' });
+  assert.ok(record.expiresAt >= payload.exp * 1000 + 10_000);
+
+  time += 5_000;
+  assert.equal(revocationStore.prune(new Date(time)), 0);
+  assert.throws(
+    () => verifyToken(token, { secret, now: new Date(time), clockToleranceSeconds: 10, revocationStore }),
+    { code: 'AUTH_TOKEN_REVOKED' }
+  );
+
+  time += 7_000;
+  assert.equal(revocationStore.prune(new Date(time)), 1);
+});
+
+test('shared revocation rejects invalid clock tolerance settings', () => {
+  const store = new InMemoryRecordStore();
+  for (const clockToleranceSeconds of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => new SharedTokenRevocationStore({ store, clockToleranceSeconds }),
+      { code: 'AUTH_INVALID_CLOCK_TOLERANCE' }
+    );
+  }
+});
+
+test('shared revocation coalesces concurrent flushes of the same pending write', async () => {
+  const store = new InMemoryRecordStore();
+  const revocationStore = new SharedTokenRevocationStore({ store });
+  const insert = store.insert.bind(store);
+  let writes = 0;
+  let releaseWrite;
+  let signalStarted;
+  const writeStarted = new Promise((resolve) => { signalStarted = resolve; });
+  const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+  store.insert = async (...args) => {
+    writes += 1;
+    signalStarted();
+    await writeGate;
+    return insert(...args);
+  };
+
+  revocationStore.revokeToken({ jti: 'concurrent-write' });
+  await writeStarted;
+  const flushes = Promise.all([revocationStore.flush(), revocationStore.flush()]);
+  assert.equal(writes, 1);
+  releaseWrite();
+  await flushes;
+  await revocationStore.flush();
+  assert.equal(writes, 1);
+});
+
 test('a refresh token rotates once across instances and reuse ends every session', async () => {
   const store = new InMemoryRecordStore();
   const instances = Array.from({ length: 4 }, () => new SharedTokenRevocationStore({ store }));
@@ -332,6 +397,45 @@ test('organisation members cannot grant or touch more than they hold', async () 
   const pending = await organizations.invite({ organizationId, actor: 'adam', email: 'late@example.com', role: 'viewer' });
   await organizations.removeMember({ organizationId, actor: 'olga', subject: 'adam' });
   await assert.rejects(organizations.acceptInvitation({ token: pending.token, subject: 'late', verifiedEmail: 'late@example.com' }), { code: 'ORGANIZATION_NOT_FOUND' }, 'a removed inviter cannot let people in');
+});
+
+test('organisation deletion rechecks authorization after a concurrent role change', async () => {
+  const { store, organizations, join } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  await join(organizationId, 'olga', 'otto', 'owner');
+
+  const deleteRecord = store.delete.bind(store);
+  let changedRole = false;
+  store.delete = async (key, options) => {
+    if (!changedRole && key.startsWith('organization:')) {
+      changedRole = true;
+      await organizations.setRole({ organizationId, actor: 'olga', subject: 'otto', role: 'viewer' });
+    }
+    return deleteRecord(key, options);
+  };
+
+  await assert.rejects(organizations.delete({ organizationId, actor: 'otto' }), { code: 'AUTH_FORBIDDEN' });
+  assert.equal((await organizations.get({ organizationId, actor: 'olga' })).members.find(({ subject }) => subject === 'otto').role, 'viewer');
+});
+
+test('organisation rejoin keeps its membership index when removal cleanup races', async () => {
+  const { store, organizations, join } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  await join(organizationId, 'olga', 'bob', 'viewer');
+  const invitation = await organizations.invite({ organizationId, actor: 'olga', email: 'bob@example.com', role: 'viewer' });
+
+  const deleteRecord = store.delete.bind(store);
+  let rejoined = false;
+  store.delete = async (key, options) => {
+    if (!rejoined && key.startsWith('membership:')) {
+      rejoined = true;
+      await organizations.acceptInvitation({ token: invitation.token, subject: 'bob', verifiedEmail: 'bob@example.com' });
+    }
+    return deleteRecord(key, options);
+  };
+
+  await organizations.removeMember({ organizationId, actor: 'olga', subject: 'bob' });
+  assert.deepEqual((await organizations.listFor('bob')).map(({ id }) => id), [organizationId]);
 });
 
 test('an organisation always keeps an owner, even in a race', async () => {

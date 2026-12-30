@@ -13,8 +13,10 @@ const GROUP = 'revocation';
  *
  * So another instance may accept a revoked access token for up to `refreshMs`,
  * and longer while the store is down (see `lastRefreshedAt` for a readiness
- * check). Refresh tokens have no such gap when rotated with
- * `rotateSharedTokenPair()`.
+ * check). Refresh-token reuse is claimed atomically by
+ * `rotateSharedTokenPair()`, but a rotation already in progress can race a
+ * session logout on another instance because the store cannot update both
+ * records atomically.
  *
  * Call `refresh()` before serving traffic, then `start()`. Await `flush()`
  * after revoking when the response must only be sent once it is durable.
@@ -28,6 +30,8 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
   #now;
   /** @type {Map<string, () => Promise<unknown>>} Writes not yet confirmed. */
   #unsaved = new Map();
+  /** @type {Map<string, {write: () => Promise<unknown>, promise: Promise<unknown>}>} */
+  #inFlightWrites = new Map();
   /** @type {Promise<void>|undefined} */
   #refreshing;
   /** @type {Promise<void>|undefined} */
@@ -37,16 +41,20 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
   #timer;
 
   /**
-   * @param {{store: import('../shared/record-store.js').RecordStore, refreshMs?: number, retentionSeconds?: number, clockSkewMs?: number, logger?: {warn?: Function}, now?: () => number}} options
+   * @param {{store: import('../shared/record-store.js').RecordStore, refreshMs?: number, retentionSeconds?: number, clockSkewMs?: number, clockToleranceSeconds?: number, logger?: {warn?: Function}, now?: () => number}} options
    *   `retentionSeconds` must be at least the longest refresh-token lifetime (default 90 days).
    *   `clockSkewMs` is how far apart the clocks of instances may be.
+   *   `clockToleranceSeconds` must be at least the largest tolerance passed to `verifyToken()`.
    */
-  constructor({ store, refreshMs = 5_000, retentionSeconds = 7_776_000, clockSkewMs = 60_000, logger = noopLogger, now = () => Date.now() }) {
+  constructor({ store, refreshMs = 5_000, retentionSeconds = 7_776_000, clockSkewMs = 60_000, clockToleranceSeconds = 0, logger = noopLogger, now = () => Date.now() }) {
     super();
+    if (!Number.isFinite(clockToleranceSeconds) || clockToleranceSeconds < 0) {
+      throw createError('AUTH_INVALID_CLOCK_TOLERANCE', 'clockToleranceSeconds must be a finite, non-negative number', { status: 400 });
+    }
     this.#store = assertRecordStore(store);
     this.#refreshMs = refreshMs;
     this.#retentionMs = retentionSeconds * 1000;
-    this.#overlapMs = clockSkewMs + refreshMs;
+    this.#overlapMs = clockSkewMs + refreshMs + clockToleranceSeconds * 1000;
     this.#logger = logger;
     this.#now = now;
   }
@@ -103,6 +111,12 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     return cutoff;
   }
 
+  /** Keeps revoked tokens cached until their verifier clock tolerance has elapsed. */
+  prune(now = new Date()) {
+    const time = now instanceof Date ? now.getTime() : new Date(now).getTime();
+    return super.prune(new Date(time - this.#overlapMs));
+  }
+
   /**
    * Atomically marks a refresh token as used across all instances. True for
    * exactly one caller.
@@ -118,11 +132,24 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 
   /** Waits for local revocations to be stored. Throws, and keeps them queued, when that fails. @returns {Promise<void>} */
   async flush() {
-    const results = await Promise.allSettled([...this.#unsaved].map(async ([key, write]) => {
-      await write();
-      if (this.#unsaved.get(key) === write) {
-        this.#unsaved.delete(key);
+    const results = await Promise.allSettled([...this.#unsaved].map(([key, write]) => {
+      const inFlight = this.#inFlightWrites.get(key);
+      if (inFlight?.write === write) {
+        return inFlight.promise;
       }
+
+      const promise = Promise.resolve().then(write).then(() => {
+        if (this.#unsaved.get(key) === write) {
+          this.#unsaved.delete(key);
+        }
+      });
+      const tracked = promise.finally(() => {
+        if (this.#inFlightWrites.get(key)?.promise === tracked) {
+          this.#inFlightWrites.delete(key);
+        }
+      });
+      this.#inFlightWrites.set(key, { write, promise: tracked });
+      return tracked;
     }));
     const failure = results.find((result) => result.status === 'rejected');
     if (failure) {

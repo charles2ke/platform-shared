@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createAuditor } from '../shared/audit.js';
 import { createError } from '../shared/errors.js';
-import { assertRecordStore, hashKey, iterateRecords } from '../shared/record-store.js';
+import { assertRecordStore, hashKey, updateRecord } from '../shared/record-store.js';
 
 export const ONE_TIME_TOKEN_PURPOSE = Object.freeze({
   EMAIL_VERIFICATION: 'email-verification',
@@ -26,8 +26,8 @@ const DEFAULT_TTL_SECONDS = {
  *
  * Tokens are 256 random bits. Only a SHA-256 hash bound to the purpose is
  * stored, so a database leak yields no usable link, a token for one purpose is
- * worthless for another, and lookups leak nothing through timing. `consume()`
- * deletes the record atomically, so of any number of concurrent uses one wins.
+ * worthless for another. `consume()` deletes the current grant atomically, so
+ * of any number of concurrent uses one wins.
  * Unknown, expired, used and wrong-purpose tokens all fail identically.
  *
  * Issuing a token invalidates the subject's earlier ones for that purpose.
@@ -39,14 +39,15 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
   assertRecordStore(store);
   const auditor = createAuditor(audit);
   const keyFor = (purpose, token) => `ott:${hashKey(purpose, token)}`;
-  const groupFor = (purpose, subject) => `ott:${hashKey(purpose, subject)}`;
+  const currentFor = (purpose, subject) => `ott:current:${hashKey(purpose, subject)}`;
 
   /** @returns {OneTimeTokenGrant} */
   function toGrant(record) {
     if (!record || record.expiresAt <= now()) {
       throw createError('AUTH_INVALID_ONE_TIME_TOKEN', 'This link is invalid, expired or already used', { status: 400 });
     }
-    return { ...record.value, expiresAt: new Date(record.expiresAt).toISOString() };
+    const { subject, purpose, data } = record.value;
+    return { subject, purpose, data, expiresAt: new Date(record.expiresAt).toISOString() };
   }
 
   function assertToken(token) {
@@ -55,11 +56,17 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
 
   /** Invalidates every outstanding token of a subject for one purpose. @param {{purpose: string, subject: string}} input @returns {Promise<number>} */
   async function revoke({ purpose, subject }) {
-    let revoked = 0;
-    for await (const record of iterateRecords(store, { group: groupFor(purpose, subject) })) {
-      revoked += Number(await store.delete(record.key));
+    return Number(Boolean(await store.take(currentFor(purpose, subject))));
+  }
+
+  async function currentGrant(purpose, token) {
+    const key = keyFor(purpose, assertToken(token));
+    const lookup = await store.get(key);
+    if (!lookup?.value?.subject) {
+      return undefined;
     }
-    return revoked;
+    const current = await store.get(currentFor(purpose, lookup.value.subject));
+    return current?.value?.tokenKey === key ? current : undefined;
   }
 
   return {
@@ -76,9 +83,14 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
       }
       const token = randomBytes(32).toString('base64url');
       const expiresAt = now() + lifetime * 1000;
-      const group = groupFor(purpose, subject);
-      await revoke({ purpose, subject });
-      await store.insert(keyFor(purpose, token), { subject, purpose, data }, { group, order: now(), expiresAt });
+      const tokenKey = keyFor(purpose, token);
+      if (!await store.insert(tokenKey, { subject }, { expiresAt })) {
+        throw createError('AUTH_TOKEN_GENERATION_FAILED', 'Could not issue a unique one-time token', { status: 500 });
+      }
+      await updateRecord(store, currentFor(purpose, subject), () => ({
+        value: { tokenKey, subject, purpose, data },
+        expiresAt
+      }));
       auditor.record({ action: 'auth.one-time-token.issue', target: subject, details: { purpose } });
       return { token, expiresAt: new Date(expiresAt).toISOString() };
     },
@@ -90,12 +102,20 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
      * @returns {Promise<OneTimeTokenGrant>}
      */
     async inspect({ purpose, token }) {
-      return toGrant(await store.get(keyFor(purpose, assertToken(token))));
+      const record = await currentGrant(purpose, token);
+      return toGrant(record);
     },
 
     /** Uses the token up. @param {{purpose: string, token: any}} input @returns {Promise<OneTimeTokenGrant>} */
     async consume({ purpose, token }) {
-      return auditor.run({ action: 'auth.one-time-token.consume', details: { purpose } }, async () => toGrant(await store.take(keyFor(purpose, assertToken(token)))), { describe: ({ subject }) => ({ target: subject }) });
+      return auditor.run({ action: 'auth.one-time-token.consume', details: { purpose } }, async () => {
+        const record = await currentGrant(purpose, token);
+        toGrant(record);
+        if (!await store.delete(record.key, { version: record.version })) {
+          return toGrant(undefined);
+        }
+        return toGrant(record);
+      }, { describe: ({ subject }) => ({ target: subject }) });
     },
 
     revoke

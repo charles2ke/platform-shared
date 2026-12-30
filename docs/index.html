@@ -337,11 +337,14 @@ await profiles.update(id, { timezone: 'Africa/Nairobi' }, { principal });</code>
     </div>
   </div>
 <pre><code>const store = new MongoRecordStore({ collection, encryptionKey });
+await store.ensureIndexes(); // once at startup, before serving traffic
 const passkeys = createPasskeyService({
   store, rpId: 'example.com', rpName: 'Social', origins: ['https://app.example.com']
 });
 
-const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential });
+const request = await passkeys.startAuthentication();
+const trustedAuthChallenge = request.challenge; // read the challenge from the trusted browser session
+const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential, expectedChallenge: trustedAuthChallenge });
 const tokens = issueTokenPair({
   subject, keyring, claims: createAuthenticationClaims({ methods, mfa })
 });

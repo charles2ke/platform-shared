@@ -11,7 +11,19 @@ const ROLES = createRoleRegistry({ member: ['profile:read'] });
  * `InMemoryRecordStore` with `MongoRecordStore` makes all of them work across
  * instances: verified sign-up, password + TOTP or passkey sign-in, step-up,
  * device sessions, password reset, and digest/inbox notifications.
- * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: InMemoryAccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, appUrl?: string, now?: () => number}} options
+ *
+ * Custom `accountStore` implementations must implement the atomic
+ * `updateEmailVerified(id, expectedEmail, emailVerified)` method. It must set
+ * `emailVerified` only when both `id` and `email` still match the supplied
+ * snapshot and return whether the update won. Do not use `upsert` as a fallback:
+ * replacing an account could overwrite a concurrent password or profile update.
+ *
+ * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: import('../src/auth/stores.js').AccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, appUrl?: string, now?: () => number}} options
+ *
+ * Await `app.start()` before serving traffic. It refreshes shared revocations,
+ * then starts revocation and notification polling. Call `app.stop()` during shutdown.
+ * A browser must keep each passkey challenge in its session and pass it back as
+ * `expectedChallenge` alongside the credential.
  */
 export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, store = new InMemoryRecordStore(), accountStore = new InMemoryAccountStore(), audit, passwordOptions, appUrl = 'https://app.example.com', now = () => Date.now() }) {
   const tokenOptions = { keyring: jwtKeyring, issuer: 'platform-shared', audience: 'secure-accounts' };
@@ -47,10 +59,50 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     return tokens;
   };
 
+  const worker = createNotificationWorker(notifications, { digest });
+  let started = false;
+  let starting;
+  let lifecycleGeneration = 0;
+
+  const start = () => {
+    if (started) return Promise.resolve();
+    if (starting?.generation === lifecycleGeneration) return starting.promise;
+    const previous = starting?.promise;
+    const attempt = { generation: lifecycleGeneration, promise: undefined };
+    starting = attempt;
+    attempt.promise = (async () => {
+      try {
+        await previous?.catch(() => undefined);
+        if (attempt.generation !== lifecycleGeneration) return;
+        await revocationStore.refresh();
+        if (attempt.generation !== lifecycleGeneration) return;
+        revocationStore.start();
+        worker.start();
+        started = true;
+      } catch (error) {
+        revocationStore.stop();
+        worker.stop();
+        throw error;
+      } finally {
+        if (starting === attempt) starting = undefined;
+      }
+    })();
+    return attempt.promise;
+  };
+
+  const stop = () => {
+    lifecycleGeneration += 1;
+    started = false;
+    revocationStore.stop();
+    worker.stop();
+  };
+
   return {
     passkeys, totp, sessions, inbox, preferences, notifications, digest, revocationStore,
     jwks: createJwksHandler(jwtKeyring),
-    worker: createNotificationWorker(notifications, { digest }),
+    worker,
+    start,
+    stop,
     requireMember: (request) => guard(request, { roles: ['member'] }),
     // Sensitive actions need two factors, used in the last five minutes.
     requireRecentMfa: (request) => guard(request, { roles: ['member'], amr: ['mfa'], maxAuthAgeSeconds: 300 }),
@@ -62,12 +114,14 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     },
     verifyEmail: async (token) => {
       const { subject, data } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.EMAIL_VERIFICATION, token });
-      const account = await accountStore.findById(subject);
       // The link proves only the address it was sent to.
+      const account = await accountStore.findById(subject);
       if (account?.email !== data.email) {
         throw createError('AUTH_EMAIL_CHANGED', 'The email address has changed since this link was sent', { status: 400 });
       }
-      await accountStore.upsert({ ...account, emailVerified: true });
+      if (!(await accountStore.updateEmailVerified(subject, data.email, true))) {
+        throw createError('AUTH_EMAIL_CHANGED', 'The email address has changed since this link was sent', { status: 400 });
+      }
     },
 
     // Returns tokens, or a short-lived challenge when a second factor is set up.
@@ -96,8 +150,11 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       await oneTimeTokens.consume({ purpose: MFA_CHALLENGE, token: mfaChallenge });
       return startSession(await accountStore.findById(subject), { methods: ['pwd', method], device });
     },
-    signInWithPasskey: async ({ credential, device }) => {
-      const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential });
+    signInWithPasskey: async ({ credential, expectedChallenge, device }) => {
+      if (typeof expectedChallenge !== 'string' || expectedChallenge.length === 0) {
+        throw createError('AUTH_INVALID_PASSKEY', 'Passkey browser challenge is required', { status: 400 });
+      }
+      const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential, expectedChallenge });
       return startSession(await accountStore.findById(subject), { methods, mfa, device });
     },
     // Keeping the session id leaves one entry per device in the session list.
@@ -108,7 +165,9 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       return tokens;
     },
 
-    // Answers the same way for unknown emails.
+    // WARNING: this example response is not enumeration-safe over HTTP because
+    // account lookup, email-provider latency/errors, and queued delivery may differ.
+    // Use a durable uniform async queue for reset requests before relying on timing.
     requestPasswordReset: async (email) => {
       const account = await accountStore.findByEmail(email);
       if (account) {
@@ -117,10 +176,15 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       }
     },
     resetPassword: async ({ token, password }) => {
-      const passwordHash = await hashPassword(password, passwordOptions);
       const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
       const account = await accountStore.findById(subject);
-      await accountStore.updatePasswordHash(subject, account.passwordHash, passwordHash);
+      if (!account) {
+        throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
+      }
+      const passwordHash = await hashPassword(password, passwordOptions);
+      if (!(await accountStore.updatePasswordHash(subject, account.passwordHash, passwordHash))) {
+        throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The password changed while the reset was being processed', { status: 409 });
+      }
       await oneTimeTokens.revoke({ purpose: MFA_CHALLENGE, subject });
       await sessions.revokeAll({ subject });
     },

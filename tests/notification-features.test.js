@@ -204,6 +204,20 @@ test('digest combines a window, then follows quiet hours, preferences and policy
   await assert.rejects(digest.add({ ...message, to: {} }), { code: 'NOTIFICATION_RECIPIENT_REQUIRED' });
 });
 
+test('digest buckets preserve channel order and quiet-hours semantics', async () => {
+  const { store, now, clock, service } = setup();
+  const digest = createNotificationDigest({ store, service, now });
+  const quietHours = NIGHT;
+  await digest.add({ ...message, channel: undefined, channels: [CHANNELS.EMAIL, CHANNELS.PUSH], strategy: 'fallback', quietHours });
+  await digest.add({ ...message, channel: undefined, channels: [CHANNELS.PUSH, CHANNELS.EMAIL], strategy: 'fallback', quietHours, bypassQuietHours: true });
+  clock.time += 3_600_000;
+  assert.equal((await digest.flush()).flushed, 2);
+  const pending = await service.listScheduled();
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending.map(({ notification }) => [notification.channels, notification.bypassQuietHours === true]),
+    [[[CHANNELS.EMAIL, CHANNELS.PUSH], false], [[CHANNELS.PUSH, CHANNELS.EMAIL], true]]);
+});
+
 test('digest enforces the schedule policy on add and flush', async () => {
   const { store, now, service } = setup({ policy: { 'notification.schedule': { permissions: ['notify'] } } });
   const digest = createNotificationDigest({ store, service, now });
@@ -232,6 +246,56 @@ test('a failed or interrupted digest is retried without being scheduled twice', 
   clock.time += 60_000;
   assert.equal((await digest.flush()).flushed, 1);
   assert.equal((await service.listScheduled()).length, 1);
+});
+
+test('digest keeps its render while an idempotency claim is incomplete', async () => {
+  let releaseFirst;
+  let signalFirst;
+  const firstStarted = new Promise((resolve) => { signalFirst = resolve; });
+  const firstBlocked = new Promise((resolve) => { releaseFirst = resolve; });
+  const enqueued = [];
+  const attempts = [];
+  const scheduler = {
+    async enqueue(notification) {
+      attempts.push(notification);
+      if (attempts.length === 1) {
+        signalFirst();
+        await firstBlocked;
+        throw new Error('worker interrupted before enqueue');
+      }
+      enqueued.push(notification);
+    }
+  };
+  const { store, now, clock, service } = setup(({ store, now }) => ({
+    scheduler,
+    idempotency: createNotificationIdempotency({ store, now })
+  }));
+  let renders = 0;
+  const digest = createNotificationDigest({ store, service, now, render: () => ({ body: `render ${++renders}` }) });
+  const { digestId } = await digest.add(message);
+  const key = `digest:${digestId}`;
+  clock.time += 3_600_000;
+  const first = digest.flush();
+  await firstStarted;
+
+  clock.time += 60_000;
+  const pending = await digest.flush();
+  assert.equal(pending.flushed, 0);
+  assert.equal(pending.failed[0].error.code, 'NOTIFICATION_IDEMPOTENCY_IN_PROGRESS');
+  assert.equal(enqueued.length, 0);
+  const stored = await store.get(key);
+  assert.equal(stored.group, 'digest');
+  assert.equal(stored.value.renderedNotification.body, 'render 1');
+  assert.equal(renders, 1);
+
+  clock.time += 300_000;
+  assert.deepEqual(await digest.flush(), { flushed: 1, failed: [] });
+  assert.equal(enqueued.length, 1);
+  assert.deepEqual(attempts[1], attempts[0]);
+  assert.equal(renders, 1);
+  assert.equal((await store.get(key)).group, undefined);
+  releaseFirst();
+  assert.equal((await first).failed[0].error.message, 'worker interrupted before enqueue');
 });
 
 test('an item added while its window is being sent goes into the next one', async () => {
@@ -332,6 +396,106 @@ test('permanent failures skip retries only when asked to', async () => {
   const strict = await run({ skipPermanentFailures: true });
   assert.deepEqual([strict.dead[0].reason, strict.dead[0].notification.channels, strict.result.deadLettered], ['permanent-failure', ['email'], true]);
   assert.deepEqual(strict.queued, [['push']]);
+});
+
+test('a failed dead-letter handoff during exception retry preserves the lease and continues the batch', async (t) => {
+  for (const unsupported of [false, true]) {
+    await t.test(unsupported ? 'scheduler cannot requeue' : 'retry limit reached', async () => {
+      const { store, adapters } = setup();
+      const scheduler = new RecordNotificationScheduler({ store, leaseMs: 1_000 });
+      if (unsupported) {
+        scheduler.requeue = undefined;
+      }
+      let failedPreferences = false;
+      let failedHandoff = true;
+      const records = [];
+      const service = new NotificationService({
+        scheduler,
+        adapters,
+        maxScheduleAttempts: unsupported ? 3 : 1,
+        preferences: { get: async (id) => {
+          if (failedPreferences && id === 'bad') {
+            throw new Error('preferences unavailable');
+          }
+          return undefined;
+        } },
+        deadLetterStore: { add: async (record) => {
+          if (failedHandoff) {
+            throw createError('BACKEND_DOWN', 'dead-letter backend unavailable');
+          }
+          records.push(record);
+        } }
+      });
+      await service.schedule({ ...message, id: 'bad', to: { userId: 'bad' } }, NOON);
+      await service.schedule({ ...message, id: 'good', to: { userId: 'good' } }, NOON + 1);
+      failedPreferences = true;
+      const result = await service.dispatchScheduled({ now: NOON + 1 });
+      assert.equal(result.processed, 2);
+      assert.equal(result.deadLettered, 0);
+      assert.equal(result.results[0].delivery.status, 'failed');
+      assert.equal(result.results[1].delivery.status, 'sent');
+      assert.deepEqual((await scheduler.list()).map(({ notification }) => notification.id), ['bad']);
+      assert.equal((await scheduler.dequeueDue(NOON + 1_000)).length, 0);
+
+      failedHandoff = false;
+      const recovered = await service.dispatchScheduled({ now: NOON + 1_001 });
+      assert.equal(recovered.deadLettered, 1);
+      assert.equal(records[0].notification.id, 'bad');
+      assert.equal(records[0].reason, unsupported ? 'scheduler-requeue-unsupported' : 'retry-limit-reached');
+      assert.equal(await scheduler.countPending(), 0);
+    });
+  }
+});
+
+test('a failed dead-letter handoff retains an in-memory scheduled entry', async () => {
+  const { adapters } = setup();
+  let failedHandoff = true;
+  const records = [];
+  const service = new NotificationService({
+    adapters,
+    maxScheduleAttempts: 1,
+    deadLetterStore: { add: async (record) => {
+      if (failedHandoff) {
+        throw new Error('dead-letter backend unavailable');
+      }
+      records.push(record);
+    } }
+  });
+  adapters.email.fail = true;
+  await service.schedule(message, NOON);
+  const result = await service.dispatchScheduled({ now: NOON });
+  assert.equal(result.deadLettered, 0);
+  assert.equal(result.pending, 1);
+  assert.deepEqual((await service.listScheduled()).map(({ notification, attempts }) => [notification.id, attempts]), [['n1', 0]]);
+  failedHandoff = false;
+  assert.equal((await service.dispatchScheduled({ now: NOON })).deadLettered, 1);
+  assert.equal(records[0].notification.id, 'n1');
+  assert.equal((await service.listScheduled()).length, 0);
+});
+
+test('replaying exhausted permanent and transient failures targets each channel once', async () => {
+  const failing = (retryable) => ({ send: async () => { throw createError('X', 'x', { details: { retryable } }); } });
+  const deadLetterStore = new InMemoryDeadLetterQueue();
+  const service = new NotificationService({
+    adapters: { email: failing(false), push: failing(true) },
+    deadLetterStore,
+    skipPermanentFailures: true,
+    maxScheduleAttempts: 1
+  });
+  await service.schedule({ ...message, channel: undefined, channels: ['email', 'push'] }, NOON);
+  await service.dispatchScheduled({ now: NOON });
+  const records = await deadLetterStore.list();
+  assert.deepEqual(records.map(({ reason, channels, notification }) => [reason, channels, notification.channels]), [
+    ['permanent-failure', ['email'], ['email']],
+    ['retry-limit-reached', ['push'], ['push']]
+  ]);
+
+  const email = new MockChannelAdapter({ channel: 'email' });
+  const push = new MockChannelAdapter({ channel: 'push' });
+  const replayService = new NotificationService({ adapters: { email, push } });
+  assert.equal((await replayDeadLetters({ service: replayService, store: deadLetterStore, when: NOON })).replayed, 2);
+  await replayService.dispatchScheduled({ now: NOON });
+  assert.deepEqual([email.deliveries.length, push.deliveries.length], [1, 1]);
 });
 
 test('services audit who did what without personal data', async () => {

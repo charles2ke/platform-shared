@@ -93,7 +93,11 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
   // Written before the member is added: a leftover entry is ignored when
   // listing, while a missing one would hide the organisation.
   async function indexMembership(organizationId, subject) {
-    await store.insert(membershipKey(organizationId, subject), { organizationId }, { group: membershipGroup(subject), order: now() });
+    await updateRecord(store, membershipKey(organizationId, subject), () => ({
+      value: { organizationId },
+      group: membershipGroup(subject),
+      order: now()
+    }));
   }
 
   return {
@@ -207,6 +211,8 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
     /** Removes a member; members may always remove themselves. @param {{organizationId: string, actor: string, subject: string}} input @returns {Promise<Organization>} */
     async removeMember({ organizationId, actor, subject }) {
       return auditor.run({ action: 'organization.member.remove', actor, target: subject, details: { organizationId } }, async () => {
+        const indexKey = membershipKey(organizationId, subject);
+        const membershipIndex = await store.get(indexKey);
         const organization = await change(organizationId, (current) => {
           const member = memberOf(current, subject);
           if (actor !== subject) {
@@ -219,7 +225,9 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
           assertOwnerRemains(members);
           return { ...current, members };
         });
-        await store.delete(membershipKey(organizationId, subject));
+        if (membershipIndex) {
+          await store.delete(indexKey, { version: membershipIndex.version });
+        }
         return organization;
       });
     },
@@ -227,10 +235,19 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
     /** Deletes the organisation. Your own data for it is yours to delete. @param {{organizationId: string, actor: string}} input @returns {Promise<void>} */
     async delete({ organizationId, actor }) {
       await auditor.run({ action: 'organization.delete', actor, target: organizationId }, async () => {
-        const organization = await load(organizationId);
-        assertMay(organization, actor, ORGANIZATION_PERMISSION.MANAGE);
-        await store.delete(keyFor(organizationId));
-        await Promise.all(organization.members.map(({ subject }) => store.delete(membershipKey(organizationId, subject))));
+        const key = keyFor(organizationId);
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          const record = await store.get(key);
+          if (!record) {
+            throw notFound();
+          }
+          assertMay(record.value, actor, ORGANIZATION_PERMISSION.MANAGE);
+          if (await store.delete(key, { version: record.version })) {
+            await Promise.all(record.value.members.map(({ subject }) => store.delete(membershipKey(organizationId, subject))));
+            return;
+          }
+        }
+        throw createError('RECORD_STORE_CONTENTION', 'The record is being changed by too many writers; try again', { status: 503 });
       });
     },
 

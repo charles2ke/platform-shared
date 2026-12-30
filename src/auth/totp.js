@@ -254,7 +254,7 @@ export function createAuthenticationClaims({ methods, mfa = false, acr, authenti
   if (!Array.isArray(methods) || methods.length === 0) {
     throw createError('AUTH_INVALID_AUTHENTICATION', 'At least one authentication method is required', { status: 500 });
   }
-  const factors = new Set(methods.map((method) => FACTORS[method]).filter(Boolean));
+  const factors = new Set(methods.map((method) => Object.hasOwn(FACTORS, method) ? FACTORS[method] : undefined).filter(Boolean));
   const amr = [...new Set([...methods, ...(mfa || factors.size > 1 ? ['mfa'] : [])])];
   return { amr, ...(acr === undefined ? {} : { acr }), auth_time: Math.floor(authenticatedAt.getTime() / 1000) };
 }

@@ -268,6 +268,32 @@ test('exposes a notification scheduler contract that requires implementations', 
   await assert.rejects(() => new InMemoryNotificationScheduler().enqueue({}, 'not-a-date'), { code: 'NOTIFICATION_INVALID_SCHEDULE_TIME' });
 });
 
+test('failed durable dead-letter handoff leaves a leased entry unacknowledged', async () => {
+  let acknowledged = 0;
+  const entries = [];
+  const deadLetterStore = new InMemoryDeadLetterQueue();
+  deadLetterStore.add = async () => { throw new Error('dead-letter backend unavailable'); };
+  const scheduler = {
+    async enqueue(notification, scheduledFor) {
+      entries.push({ notification, scheduledFor, leaseId: 'lease-1', attempts: 0 });
+    },
+    async dequeueDue() {
+      return [...entries];
+    },
+    async acknowledge() {
+      acknowledged += 1;
+    }
+  };
+  const push = new MockChannelAdapter({ channel: CHANNELS.PUSH, fail: true });
+  const service = new NotificationService({ adapters: { push }, scheduler, deadLetterStore, maxScheduleAttempts: 1 });
+
+  await service.schedule({ id: 'push-durable', channel: CHANNELS.PUSH, body: 'Go' }, new Date('2026-01-01T00:00:00Z'));
+  const result = await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') });
+  assert.equal(result.deadLettered, 0);
+  assert.equal(acknowledged, 0);
+  assert.equal(entries.length, 1);
+});
+
 test('reports dead letters when an injected scheduler cannot requeue', async () => {
   const push = new MockChannelAdapter({ channel: CHANNELS.PUSH, fail: true });
   const entries = [];

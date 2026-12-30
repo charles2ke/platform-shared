@@ -294,6 +294,16 @@ export class MongoAccountStore extends AccountStore {
     return result.matchedCount === 1;
   }
 
+  /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
+  async updateEmailVerified(id, expectedEmail, emailVerified) {
+    assertSafeId(id);
+    const result = await this.#policy.execute(() => this.#collection.updateOne(
+      { id, email: expectedEmail },
+      { $set: { emailVerified, updatedAt: new Date().toISOString() } }
+    ));
+    return result.matchedCount === 1;
+  }
+
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async findById(id) {
     assertSafeId(id);

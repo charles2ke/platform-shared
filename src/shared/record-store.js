@@ -200,7 +200,7 @@ export async function* iterateRecords(store, { limit = 100, ...query }) {
   for (;;) {
     const page = await store.list({ ...query, limit, after });
     yield* page;
-    if (page.length < limit) {
+    if (page.length === 0) {
       return;
     }
     const { order, key } = page.at(-1);

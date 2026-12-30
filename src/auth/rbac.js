@@ -71,9 +71,11 @@ function meetsStepUp(principal, { amr, acr, maxAuthAgeSeconds }) {
     return false;
   }
   if (maxAuthAgeSeconds !== undefined) {
+    if (!Number.isFinite(claims.auth_time) || !Number.isFinite(maxAuthAgeSeconds) || maxAuthAgeSeconds < 0) {
+      return false;
+    }
     const age = Date.now() / 1000 - claims.auth_time;
-    // NaN (no auth_time, or an invalid limit) also fails this comparison.
-    return typeof claims.auth_time === 'number' && typeof maxAuthAgeSeconds === 'number' && age <= maxAuthAgeSeconds;
+    return age >= 0 && age <= maxAuthAgeSeconds;
   }
   return true;
 }

@@ -237,6 +237,182 @@ test('travel and basa examples expose pending queues and cancellation', async ()
   assert.equal((await basa.dispatchDueOrderUpdates(when)).processed, 0);
 });
 
+test('secure accounts start awaits revocation refresh and stop cleans both polling loops', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email } });
+
+  let refreshes = 0;
+  let revocationStarts = 0;
+  let revocationStops = 0;
+  let workerStarts = 0;
+  let workerStops = 0;
+  app.revocationStore.refresh = async () => { refreshes += 1; };
+  app.revocationStore.start = () => { revocationStarts += 1; };
+  app.revocationStore.stop = () => { revocationStops += 1; };
+  app.worker.start = () => { workerStarts += 1; };
+  app.worker.stop = () => { workerStops += 1; };
+
+  await app.start();
+  assert.equal(refreshes, 1);
+  assert.equal(revocationStarts, 1);
+  assert.equal(workerStarts, 1);
+  app.stop();
+  assert.equal(revocationStops, 1);
+  assert.equal(workerStops, 1);
+});
+
+test('concurrent secure account starts share the initial refresh', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: {} });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let refreshes = 0;
+  let starts = 0;
+  app.revocationStore.refresh = async () => { refreshes += 1; await gate; };
+  app.revocationStore.start = () => { starts += 1; };
+  app.worker.start = () => {};
+  const first = app.start();
+  const second = app.start();
+  assert.equal(first, second);
+  release();
+  await Promise.all([first, second]);
+  assert.equal(refreshes, 1);
+  assert.equal(starts, 1);
+  app.stop();
+});
+
+test('secure accounts start failure cleans polling and stop can cancel an in-flight refresh', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email } });
+
+  let revocationStops = 0;
+  let workerStops = 0;
+  app.revocationStore.stop = () => { revocationStops += 1; };
+  app.worker.stop = () => { workerStops += 1; };
+  app.revocationStore.refresh = async () => { throw new Error('revocation unavailable'); };
+  await assert.rejects(app.start(), /revocation unavailable/);
+  assert.equal(revocationStops, 1);
+  assert.equal(workerStops, 1);
+  assert.equal(app.worker.isStarted(), false);
+
+  const canceled = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email } });
+  let release;
+  const refresh = new Promise((resolve) => { release = resolve; });
+  canceled.revocationStore.refresh = () => refresh;
+  let revocationStarts = 0;
+  canceled.revocationStore.start = () => { revocationStarts += 1; };
+  const first = canceled.start();
+  canceled.stop();
+  release();
+  await first;
+  assert.equal(revocationStarts, 0);
+
+  const restarted = canceled.start();
+  await restarted;
+  assert.equal(revocationStarts, 1);
+  canceled.stop();
+});
+
+test('secure accounts start,start,stop does not restart after the refresh settles', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email } });
+
+  let release;
+  const refresh = new Promise((resolve) => { release = resolve; });
+  app.revocationStore.refresh = () => refresh;
+  let revocationStarts = 0;
+  let workerStarts = 0;
+  app.revocationStore.start = () => { revocationStarts += 1; };
+  app.worker.start = () => { workerStarts += 1; };
+
+  const first = app.start();
+  const second = app.start();
+  app.stop();
+  release();
+  await Promise.all([first, second]);
+  assert.equal(revocationStarts, 0);
+  assert.equal(workerStarts, 0);
+});
+
+test('secure accounts start restarted during a canceled refresh starts after the refresh settles', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email } });
+
+  let release;
+  const refresh = new Promise((resolve) => { release = resolve; });
+  app.revocationStore.refresh = () => refresh;
+  let revocationStarts = 0;
+  let workerStarts = 0;
+  app.revocationStore.start = () => { revocationStarts += 1; };
+  app.worker.start = () => { workerStarts += 1; };
+
+  const first = app.start();
+  app.stop();
+  const restarted = app.start();
+  assert.equal(revocationStarts, 0);
+  release();
+  await Promise.all([first, restarted]);
+  assert.equal(revocationStarts, 1);
+  assert.equal(workerStarts, 1);
+  app.stop();
+});
+
+test('secure accounts email verification CAS does not overwrite a concurrent password change', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const concurrentHash = await hashPassword('concurrent password', { cost: 2 ** 10 });
+  class ConcurrentEmailChangeStore extends InMemoryAccountStore {
+    async updateEmailVerified(id, expectedEmail, emailVerified) {
+      const current = await this.findById(id);
+      await this.upsert({ ...current, passwordHash: concurrentHash, roles: ['admin'] });
+      return super.updateEmailVerified(id, expectedEmail, emailVerified);
+    }
+  }
+  const accountStore = new ConcurrentEmailChangeStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions: { cost: 2 ** 10 } });
+
+  await app.register({ id: 'u-email', email: 'ada@example.com', password: 'old password' });
+  const token = email.deliveries.at(-1).message.body.split('#')[1];
+
+  await app.verifyEmail(token);
+  const updated = await accountStore.findById('u-email');
+  assert.equal(updated.emailVerified, true);
+  assert.equal(updated.passwordHash, concurrentHash);
+  assert.deepEqual(updated.roles, ['admin']);
+});
+
+test('secure accounts password reset rejects a concurrent password CAS winner', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const concurrentHash = await hashPassword('concurrent password', { cost: 2 ** 10 });
+  class ResetRaceStore extends InMemoryAccountStore {
+    async updatePasswordHash(id, expectedHash, passwordHash) {
+      const current = await this.findById(id);
+      await this.upsert({ ...current, passwordHash: concurrentHash });
+      return super.updatePasswordHash(id, expectedHash, passwordHash);
+    }
+  }
+  const accountStore = new ResetRaceStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions: { cost: 2 ** 10 } });
+
+  await app.register({ id: 'u-reset-race', email: 'race@example.com', password: 'old password' });
+  await app.requestPasswordReset('race@example.com');
+  const token = email.deliveries.at(-1).message.body.split('#')[1];
+  await assert.rejects(app.resetPassword({ token, password: 'new password' }), { code: 'AUTH_PASSWORD_RESET_CONFLICT' });
+  assert.equal((await accountStore.findById('u-reset-race')).passwordHash, concurrentHash);
+});
+
 test('secure accounts example covers verification, MFA, passkeys, sessions, reset and digests', async () => {
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
@@ -272,8 +448,18 @@ test('secure accounts example covers verification, MFA, passkeys, sessions, rese
   assert.equal(app.requireRecentMfa(bearer(refreshed.accessToken)).id, 'u1');
 
   const authenticator = createAuthenticator({ rpId: 'app.example.com' });
-  await app.passkeys.finishRegistration({ subject: 'u1', credential: authenticator.create(await app.passkeys.startRegistration({ subject: 'u1', userName: login.email })) });
-  const passkey = await app.signInWithPasskey({ credential: authenticator.get(await app.passkeys.startAuthentication()), device: { name: 'Key' } });
+  const registration = await app.passkeys.startRegistration({ subject: 'u1', userName: login.email });
+  await app.passkeys.finishRegistration({ subject: 'u1', credential: authenticator.create(registration), expectedChallenge: registration.challenge });
+  const authentication = await app.passkeys.startAuthentication();
+  await assert.rejects(
+    app.signInWithPasskey({ credential: authenticator.get(authentication), device: { name: 'Key' } }),
+    { code: 'AUTH_INVALID_PASSKEY' }
+  );
+  await assert.rejects(
+    app.signInWithPasskey({ credential: authenticator.get(authentication), expectedChallenge: 'wrong-browser-challenge', device: { name: 'Key' } }),
+    { code: 'AUTH_INVALID_PASSKEY' }
+  );
+  const passkey = await app.signInWithPasskey({ credential: authenticator.get(authentication), expectedChallenge: authentication.challenge, device: { name: 'Key' } });
   assert.equal(app.requireRecentMfa(bearer(passkey.accessToken)).id, 'u1');
 
   const sent = email.deliveries.length;

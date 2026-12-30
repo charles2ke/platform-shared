@@ -56,8 +56,10 @@ export function keyringFromJwks(jwks) {
 /**
  * Fetches and caches another service's JWK Set. `keyringFor(token)` refetches
  * when the token names an unknown key, at most once per `cooldownSeconds` so
- * made-up key ids cannot be used to flood the issuer. `verifyToken()` stays
- * synchronous: `verifyToken(token, { keyring: await jwks.keyringFor(token), issuer, audience })`.
+ * made-up key ids cannot flood the issuer. Refreshes also respect the cooldown
+ * after cache expiry; an expired cache fails closed until a retry is allowed.
+ * `verifyToken()` stays synchronous:
+ * `verifyToken(token, { keyring: await jwks.keyringFor(token), issuer, audience })`.
  *
  * @param {{url: string, fetchImpl?: any, cacheSeconds?: number, cooldownSeconds?: number, timeoutMs?: number, now?: () => number}} options
  * @returns {RemoteJwks}
@@ -68,6 +70,9 @@ export function createRemoteJwks({ url, fetchImpl, cacheSeconds = 600, cooldownS
   let keyring;
   let fetchedAt = -Infinity;
   let attemptedAt = -Infinity;
+  let failedAt = -Infinity;
+  /** @type {unknown} */
+  let lastFailure;
   /** @type {Promise<Keyring>|undefined} */
   let pending;
 
@@ -80,7 +85,14 @@ export function createRemoteJwks({ url, fetchImpl, cacheSeconds = 600, cooldownS
         }
         keyring = keyringFromJwks(body);
         fetchedAt = now();
+        failedAt = -Infinity;
+        lastFailure = undefined;
         return keyring;
+      })
+      .catch((error) => {
+        failedAt = now();
+        lastFailure = error;
+        throw error;
       })
       .finally(() => { pending = undefined; });
     return pending;
@@ -89,7 +101,20 @@ export function createRemoteJwks({ url, fetchImpl, cacheSeconds = 600, cooldownS
   return {
     async keyringFor(token) {
       const { header } = decodeToken(token);
-      if (keyring === undefined || now() - fetchedAt >= cacheSeconds * 1000) {
+      const currentTime = now();
+      if (keyring === undefined || currentTime - fetchedAt >= cacheSeconds * 1000) {
+        if (pending !== undefined) {
+          return pending;
+        }
+        if (currentTime - failedAt < cooldownSeconds * 1000) {
+          throw lastFailure;
+        }
+        if (keyring !== undefined && currentTime - attemptedAt < cooldownSeconds * 1000) {
+          throw createError('AUTH_JWKS_UNAVAILABLE', 'JWKS cache expired before another refresh is allowed', {
+            status: 502,
+            details: { retryAfterSeconds: Math.ceil((cooldownSeconds * 1000 - (currentTime - attemptedAt)) / 1000) }
+          });
+        }
         return refresh();
       }
       const known = header?.kid === undefined || keyring.keyIds.includes(header.kid);

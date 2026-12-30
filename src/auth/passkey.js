@@ -68,8 +68,9 @@ function importKey(jwk) {
  *
  * Challenges are random, stored hashed, expire, and are deleted when read, so
  * a response cannot be replayed. Keep the challenge in the browser session too
- * and compare it on return, so nobody can be signed in to another person's
- * account by a forged request. Origin and relying-party id are checked on
+ * and pass the server-session-bound value back as `expectedChallenge` on
+ * `finish*()`, so nobody can substitute or replay it in another browser.
+ * The browser must not be allowed to choose this value freely. Origin and relying-party id are checked on
  * every response, which is what makes passkeys phishing-resistant: list only
  * origins you control. A signature counter that goes backwards is refused as a
  * cloned authenticator. Attestation is requested as `none` and not verified:
@@ -102,7 +103,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
   }
 
   /** Checks clientDataJSON and uses up the challenge it answers. */
-  async function openClientData(encoded, type) {
+  async function openClientData(encoded, type, expectedChallenge) {
     const raw = decodeField(encoded, 'clientDataJSON');
     let clientData;
     try {
@@ -115,6 +116,19 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     }
     if (!origins.includes(clientData.origin) || clientData.crossOrigin === true) {
       throw invalid('Passkey response comes from an unexpected origin');
+    }
+    if (expectedChallenge !== undefined) {
+      if (typeof expectedChallenge !== 'string' || !/^[A-Za-z0-9_-]+$/.test(expectedChallenge)) {
+        throw invalid('Passkey browser challenge is missing or malformed');
+      }
+      if (typeof clientData.challenge !== 'string') {
+        throw invalid('Passkey browser challenge is missing or malformed');
+      }
+      const actual = Buffer.from(clientData.challenge, 'base64url');
+      const expected = Buffer.from(expectedChallenge, 'base64url');
+      if (actual.length === 0 || !sameBytes(actual, expected)) {
+        throw invalid('Passkey browser challenge does not match');
+      }
     }
     const record = typeof clientData.challenge === 'string' && clientData.challenge.length > 0
       ? await store.take(challengeKey(clientData.challenge))
@@ -178,12 +192,12 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     },
 
     /**
-     * @param {{subject: string, credential: PublicKeyCredentialJson|any, name?: string}} input `subject` is the signed-in user.
+     * @param {{subject: string, credential: PublicKeyCredentialJson|any, name?: string, expectedChallenge?: string}} input `subject` is the signed-in user.
      * @returns {Promise<PasskeySummary>}
      */
-    async finishRegistration({ subject, credential, name }) {
+    async finishRegistration({ subject, credential, name, expectedChallenge }) {
       return auditor.run({ action: 'auth.passkey.register', actor: subject, target: subject }, async () => {
-        const { challenge } = await openClientData(credential?.response?.clientDataJSON, 'webauthn.create');
+        const { challenge } = await openClientData(credential?.response?.clientDataJSON, 'webauthn.create', expectedChallenge);
         if (challenge.subject !== subject) {
           throw invalid('Passkey challenge belongs to another user');
         }
@@ -241,13 +255,13 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     },
 
     /**
-     * @param {{credential: PublicKeyCredentialJson|any}} input
+     * @param {{credential: PublicKeyCredentialJson|any, expectedChallenge?: string}} input
      * @returns {Promise<{subject: string, passkey: PasskeySummary, userVerified: boolean, methods: string[], mfa: boolean}>}
      *   Pass `methods` and `mfa` to `createAuthenticationClaims()`.
      */
-    async finishAuthentication({ credential }) {
+    async finishAuthentication({ credential, expectedChallenge }) {
       return auditor.run({ action: 'auth.passkey.authenticate' }, async () => {
-        const { challenge, clientDataHash } = await openClientData(credential?.response?.clientDataJSON, 'webauthn.get');
+        const { challenge, clientDataHash } = await openClientData(credential?.response?.clientDataJSON, 'webauthn.get', expectedChallenge);
         decodeField(credential.id, 'id');
         const data = decodeField(credential.response.authenticatorData, 'authenticatorData');
         const signature = decodeField(credential.response.signature, 'signature');

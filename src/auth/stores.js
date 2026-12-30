@@ -24,6 +24,11 @@ export class AccountStore {
     return notImplemented('updatePasswordHash');
   }
 
+  /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
+  async updateEmailVerified(id, expectedEmail, emailVerified) {
+    return notImplemented('updateEmailVerified');
+  }
+
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async findById(id) {
     return notImplemented('findById');
@@ -78,6 +83,16 @@ export class InMemoryAccountStore extends AccountStore {
       return false;
     }
     account.passwordHash = passwordHash;
+    return true;
+  }
+
+  /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
+  async updateEmailVerified(id, expectedEmail, emailVerified) {
+    const account = this.#accounts.get(id);
+    if (!account || account.email !== expectedEmail) {
+      return false;
+    }
+    account.emailVerified = emailVerified;
     return true;
   }
 

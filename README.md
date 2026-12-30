@@ -440,7 +440,7 @@ await throttle.attempt(`account:${email}`); // counts first, throws while locked
 const scheduler = new RecordNotificationScheduler({ store });
 ```
 
-`isRevoked()` stays synchronous, so another instance can accept a revoked access token until its next poll, and for longer while the database is down. Alert on `revocationStore.lastRefreshedAt`. Rotate refresh tokens with `await rotateSharedTokenPair()`, which allows one use across all instances. `retentionSeconds` (90 days) must be at least your longest refresh-token lifetime.
+`isRevoked()` stays synchronous, so another instance can accept a revoked access token until its next poll, and for longer while the database is down. Alert on `revocationStore.lastRefreshedAt`. Rotate refresh tokens with `await rotateSharedTokenPair()`, which allows one use across all instances. `retentionSeconds` (90 days) must be at least your longest refresh-token lifetime. Set `clockToleranceSeconds` on the revocation store to at least the largest verification tolerance used by the deployment.
 
 ### Let other services verify tokens without the secret
 
@@ -467,6 +467,8 @@ const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOS
 
 Tokens are single-use, expire, are stored only as hashes, and a new one replaces the previous one for the same purpose and subject. Put the address in `data` when verifying an email, so the link proves only that address. End the user's sessions after a reset.
 
+When upgrading from an earlier implementation of one-time tokens, outstanding links must be reissued. Update all instances together so older instances do not issue links using the previous storage format.
+
 ### Require a second factor
 
 ```js
@@ -488,13 +490,15 @@ The same requirements work in `authorize()` and access policies. Refreshing toke
 const passkeys = createPasskeyService({ store, rpId: 'example.com', rpName: 'Social', origins: ['https://app.example.com'] });
 
 const creation = await passkeys.startRegistration({ subject, userName: email });
-await passkeys.finishRegistration({ subject, credential, name: 'Laptop' });
+const trustedCreationChallenge = creation.challenge; // store server-side in the authenticated browser session
+await passkeys.finishRegistration({ subject, credential, name: 'Laptop', expectedChallenge: trustedCreationChallenge });
 
 const request = await passkeys.startAuthentication();
-const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential });
+const trustedAuthChallenge = request.challenge; // store in an HttpOnly, server-bound browser session
+const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential, expectedChallenge: trustedAuthChallenge });
 ```
 
-In the browser, pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` and send back `credential.toJSON()`. Keep the challenge in the browser's session cookie and compare it as well, so a response cannot be used in another browser. Attestation is not checked, so do not rely on a passkey's make or model.
+In the browser, pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` and send back `credential.toJSON()`. Store the challenge in a trusted, server-bound browser session (for example an HttpOnly, SameSite session cookie) and read the expected value from that server session; never trust a challenge submitted freely by the browser request. Pass it as `expectedChallenge` to `finishRegistration()` or `finishAuthentication()` before the server consumes the challenge. A response cannot then be substituted across browsers or sessions. Attestation is not checked, so do not rely on a passkey's make or model.
 
 ### Sign in with Google, Microsoft or another OIDC provider
 

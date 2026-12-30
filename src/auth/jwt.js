@@ -107,6 +107,7 @@ export class JwtKeyring {
  */
 
 const canSign = (material) => material?.secret !== undefined || material?.privateKey !== undefined;
+const isPemEncoded = (value) => typeof value === 'string' && /-----BEGIN [A-Z0-9 -]+-----/i.test(value);
 
 /** @returns {KeyMaterial} */
 function toKeyMaterial(key) {
@@ -118,8 +119,7 @@ function toKeyMaterial(key) {
     if (typeof secret !== 'string' || secret.length < 32) {
       throw keyringError(`JWT keyring key "${id}" needs a secret of at least 32 characters`);
     }
-    // A public PEM used as an HMAC secret would let anyone sign tokens.
-    if (secret.includes('-----BEGIN PUBLIC KEY-----') || (algorithm !== undefined && algorithm !== 'HS256')) {
+    if (isPemEncoded(secret) || (algorithm !== undefined && algorithm !== 'HS256')) {
       throw keyringError(`JWT keyring key "${id}" must pass key pairs as privateKey or publicKey, not secret`);
     }
     return { alg: 'HS256', secret };
@@ -253,7 +253,7 @@ function signatureMatches(signingInput, key, providedSignature) {
 }
 
 function assertSecret(secret) {
-  if (!secret || typeof secret !== 'string' || secret.length < 32) {
+  if (!secret || typeof secret !== 'string' || secret.length < 32 || isPemEncoded(secret)) {
     throw createError('AUTH_MISSING_SECRET', 'A JWT secret is required', { status: 500 });
   }
 }

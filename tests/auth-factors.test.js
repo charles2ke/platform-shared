@@ -57,6 +57,43 @@ test('one-time tokens expire, are superseded and can be revoked', async () => {
   await assert.rejects(tokens.consume({ purpose: RESET, token: second.token }), invalid);
 });
 
+test('concurrent issuance leaves only one token valid across service instances', async () => {
+  const { store, now } = setup();
+  const first = createOneTimeTokenService({ store, now });
+  const second = createOneTimeTokenService({ store, now });
+  const issued = await Promise.all([
+    first.issue({ purpose: RESET, subject: 'u1' }),
+    second.issue({ purpose: RESET, subject: 'u1' })
+  ]);
+  const results = await Promise.allSettled(issued.map(({ token }) => first.consume({ purpose: RESET, token })));
+  assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1);
+  assert.equal(results.filter(({ status, reason }) => status === 'rejected' && reason.code === 'AUTH_INVALID_ONE_TIME_TOKEN').length, 1);
+});
+
+test('a replaced token cannot be consumed after its replacement is issued', async () => {
+  let release;
+  let deletionStarted;
+  const started = new Promise((resolve) => { deletionStarted = resolve; });
+  const proceed = new Promise((resolve) => { release = resolve; });
+  class DelayedDeleteStore extends InMemoryRecordStore {
+    async delete(key, options) {
+      if (key.startsWith('ott:current:')) {
+        deletionStarted();
+        await proceed;
+      }
+      return super.delete(key, options);
+    }
+  }
+  const tokens = createOneTimeTokenService({ store: new DelayedDeleteStore() });
+  const old = await tokens.issue({ purpose: RESET, subject: 'u1' });
+  const consuming = tokens.consume({ purpose: RESET, token: old.token });
+  await started;
+  const replacement = await tokens.issue({ purpose: RESET, subject: 'u1' });
+  release();
+  await assert.rejects(consuming, { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+  assert.equal((await tokens.consume({ purpose: RESET, token: replacement.token })).subject, 'u1');
+});
+
 test('TOTP matches RFC 6238 and builds an otpauth URI', () => {
   const secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
   assert.equal(totpCode(secret, { time: 59_000, digits: 8 }), '94287082');
@@ -165,6 +202,28 @@ test('passkey responses cannot be replayed and challenges expire', async () => {
   const late = authenticator.get(await passkeys.startAuthentication());
   clock.time += 300_000;
   await assert.rejects(passkeys.finishAuthentication({ credential: late }), invalid);
+});
+
+test('passkey authentication binds the browser challenge', async () => {
+  const { passkeys, authenticator } = await registered();
+  const options = await passkeys.startAuthentication();
+  const credential = authenticator.get(options);
+  await assert.rejects(
+    passkeys.finishAuthentication({
+      credential: authenticator.get(options, { client: { challenge: { wrong: 'type' } } }),
+      expectedChallenge: options.challenge
+    }),
+    { code: 'AUTH_INVALID_PASSKEY' }
+  );
+  await assert.rejects(
+    passkeys.finishAuthentication({ credential, expectedChallenge: { wrong: 'type' } }),
+    { code: 'AUTH_INVALID_PASSKEY' }
+  );
+  await assert.rejects(
+    passkeys.finishAuthentication({ credential, expectedChallenge: 'a-different-challenge' }),
+    { code: 'AUTH_INVALID_PASSKEY' }
+  );
+  assert.equal((await passkeys.finishAuthentication({ credential, expectedChallenge: options.challenge })).subject, 'u1');
 });
 
 test('passkey sign-in rejects responses for another origin, site, operation or user', async () => {

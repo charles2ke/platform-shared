@@ -57,7 +57,14 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
         data,
         addedAt: new Date(time).toISOString()
       };
-      const bucket = hashKey(recipientId, JSON.stringify([notification.to, notification.category ?? null, [...channels].sort(), strategy]));
+      const bucket = hashKey(recipientId, JSON.stringify([
+        notification.to,
+        notification.category ?? null,
+        channels,
+        strategy,
+        notification.quietHours ?? null,
+        notification.bypassQuietHours === true
+      ]));
 
       // A window that is already being sent is closed: use the next one.
       for (let closesAt = (Math.floor(time / windowMs) + 1) * windowMs; ; closesAt += windowMs) {
@@ -92,11 +99,25 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
         if (!await store.replace(key, { ...value, sealed: true }, { version, group: GROUP, order: time + leaseMs })) {
           continue;
         }
+        let effectiveVersion = version + 1;
         try {
-          const content = render({ recipientId: base.to.userId, category: base.category, items, total, base });
-          await scheduleOnce({ ...base, ...content, id: digestId }, at, digestId, principal);
+          const renderedNotification = value.renderedNotification
+            ?? { ...base, ...render({ recipientId: base.to.userId, category: base.category, items, total, base }), id: digestId };
+          if (!value.renderedNotification) {
+            if (!await store.replace(key, { ...value, sealed: true, renderedNotification }, {
+              version: effectiveVersion,
+              group: GROUP,
+              order: time + leaseMs
+            })) {
+              throw createError('NOTIFICATION_DIGEST_STATE_CONFLICT', 'Digest changed while scheduling', { status: 409 });
+            }
+            effectiveVersion += 1;
+          }
+          await scheduleOnce(renderedNotification, at, digestId, principal);
           // Kept outside the group for a while, so a late add() cannot reopen it.
-          await store.replace(key, { sealed: true }, { version: version + 1, expiresAt: Math.max(time, now()) + TOMBSTONE_MS });
+          if (!await store.replace(key, { sealed: true }, { version: effectiveVersion, expiresAt: Math.max(time, now()) + TOMBSTONE_MS })) {
+            throw createError('NOTIFICATION_DIGEST_STATE_CONFLICT', 'Digest could not be tombstoned', { status: 409 });
+          }
           flushed += 1;
         } catch (error) {
           const normalized = normalizeError(error, 'NOTIFICATION_DIGEST_FAILED');
@@ -109,14 +130,7 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
   };
 
   async function scheduleOnce(notification, at, digestId, principal) {
-    try {
-      await service.schedule(notification, at, { principal, ...(service.idempotency ? { idempotencyKey: digestId } : {}) });
-    } catch (error) {
-      // A custom render that varies between attempts: it was scheduled before.
-      if (normalizeError(error).code !== 'NOTIFICATION_IDEMPOTENCY_CONFLICT') {
-        throw error;
-      }
-    }
+    await service.schedule(notification, at, { principal, ...(service.idempotency ? { idempotencyKey: digestId } : {}) });
   }
 }
 
