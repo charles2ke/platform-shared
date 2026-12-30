@@ -252,7 +252,12 @@ export function createIdentityLinker({ store, profiles, principal, audit }) {
       return identities;
     },
 
-    /** Make sure another way to sign in remains first. @param {{profileId: string, issuer: string, subject: string}} input @returns {Promise<boolean>} */
+    /**
+     * Removes an identity, including the last one: the linker cannot see
+     * passwords or passkeys. Before calling, the caller must make sure another
+     * way to sign in remains, and serialise that check with other removals.
+     * @param {{profileId: string, issuer: string, subject: string}} input @returns {Promise<boolean>}
+     */
     async unlink({ profileId, issuer, subject }) {
       const record = await store.get(keyFor({ issuer, subject }));
       const removed = record?.value.profileId === profileId && await store.delete(record.key, { version: record.version });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
+import { createError } from '../src/shared/errors.js';
 import {
   authorize,
   createAccessPolicy,
@@ -15,6 +16,7 @@ import {
   InMemoryTokenRevocationStore,
   issueToken,
   issueTokenPair,
+  ONE_TIME_TOKEN_PURPOSE,
   rotateSharedTokenPair,
   rotateTokenPair,
   SharedTokenRevocationStore,
@@ -376,6 +378,40 @@ test('organisation invitations are bound to the address and single use', async (
   await assert.rejects(organizations.acceptInvitation({ token: again.token, subject: 'bob', verifiedEmail: 'bob@example.com' }), { code: 'ORGANIZATION_ALREADY_MEMBER' });
   assert.equal(await organizations.revokeInvitation({ organizationId, actor: 'olga', email: 'bob@example.com' }), true);
   await assert.rejects(organizations.acceptInvitation({ token: again.token, subject: 'bob', verifiedEmail: 'bob@example.com' }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+});
+
+test('a join rejected after the invitation is claimed gives the invitation back', async () => {
+  const { store, tokens, organizations } = organizationSetup();
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
+  const email = 'bob@example.com';
+  const { token } = await organizations.invite({ organizationId, actor: 'olga', email, role: 'viewer' });
+  const accept = () => organizations.acceptInvitation({ token, subject: 'bob', verifiedEmail: email });
+
+  const replace = store.replace.bind(store);
+  let contended = true;
+  store.replace = async (key, value, options) => (contended && key.startsWith('organization:') ? false : replace(key, value, options));
+  await assert.rejects(accept(), { code: 'RECORD_STORE_CONTENTION' });
+  contended = false;
+
+  const results = await Promise.allSettled([accept(), accept()]);
+  assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1);
+  await assert.rejects(tokens.inspect({ purpose: ONE_TIME_TOKEN_PURPOSE.INVITATION, token }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+});
+
+test('a revoked or half-completed redemption does not give the token back', async () => {
+  const { tokens } = organizationSetup();
+  const purpose = ONE_TIME_TOKEN_PURPOSE.INVITATION;
+  const invalid = { code: 'AUTH_INVALID_ONE_TIME_TOKEN' };
+  const revoked = await tokens.issue({ purpose, subject: 'a' });
+  await assert.rejects(tokens.redeem({ purpose, token: revoked.token }, async () => {
+    assert.equal(await tokens.revoke({ purpose, subject: 'a' }), 0);
+    throw createError('REJECTED', 'no');
+  }), { code: 'REJECTED' });
+  await assert.rejects(tokens.inspect({ purpose, token: revoked.token }), invalid);
+
+  const failed = await tokens.issue({ purpose, subject: 'b' });
+  await assert.rejects(tokens.redeem({ purpose, token: failed.token }, async () => { throw new Error('connection lost'); }), /connection lost/);
+  await assert.rejects(tokens.inspect({ purpose, token: failed.token }), invalid);
 });
 
 test('organisation members cannot grant or touch more than they hold', async () => {

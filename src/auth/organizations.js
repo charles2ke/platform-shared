@@ -185,9 +185,11 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
           return { ...organization, members: [...organization.members, { subject, role: data.role, joinedAt: new Date(now()).toISOString() }] };
         };
         admit(await load(data.organizationId));
-        await tokens.consume({ purpose, token });
-        await indexMembership(data.organizationId, subject);
-        return change(data.organizationId, admit);
+        // A join rejected after this point gives the invitation back.
+        return tokens.redeem({ purpose, token }, async () => {
+          await indexMembership(data.organizationId, subject);
+          return change(data.organizationId, admit);
+        });
       }, { describe: ({ id }) => ({ target: id }) });
     },
 

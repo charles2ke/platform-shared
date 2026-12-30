@@ -465,7 +465,7 @@ const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PA
 const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
 ```
 
-Tokens are single-use, expire, are stored only as hashes, and a new one replaces the previous one for the same purpose and subject. Put the address in `data` when verifying an email, so the link proves only that address. End the user's sessions after a reset.
+Tokens are single-use, expire, are stored only as hashes, and a new one replaces the previous one for the same purpose and subject. Put the address in `data` when verifying an email, so the link proves only that address. End the user's sessions after a reset. When the token should be spent only if the follow-up work succeeds, use `redeem()`, as organisation invitations do.
 
 When upgrading from an earlier implementation of one-time tokens, outstanding links must be reissued. Update all instances together so older instances do not issue links using the previous storage format.
 
@@ -498,7 +498,7 @@ const trustedAuthChallenge = request.challenge; // store in an HttpOnly, server-
 const { subject, methods, mfa } = await passkeys.finishAuthentication({ credential, expectedChallenge: trustedAuthChallenge });
 ```
 
-In the browser, pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` and send back `credential.toJSON()`. Store the challenge in a trusted, server-bound browser session (for example an HttpOnly, SameSite session cookie) and read the expected value from that server session; never trust a challenge submitted freely by the browser request. Pass it as `expectedChallenge` to `finishRegistration()` or `finishAuthentication()` before the server consumes the challenge. A response cannot then be substituted across browsers or sessions. Attestation is not checked, so do not rely on a passkey's make or model.
+In the browser, pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` and send back `credential.toJSON()`. Store the challenge in a trusted, server-bound browser session (for example an HttpOnly, SameSite session cookie) and read the expected value from that server session; never trust a challenge submitted freely by the browser request. `finishRegistration()` and `finishAuthentication()` require it as `expectedChallenge` and reject the response without it. A response cannot then be substituted across browsers or sessions. Attestation is not checked, so do not rely on a passkey's make or model.
 
 ### Sign in with Google, Microsoft or another OIDC provider
 

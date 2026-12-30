@@ -127,6 +127,11 @@ test('TOTP enrolment must be confirmed and cannot be overwritten', async () => {
   assert.doesNotMatch(persisted, new RegExp(stored));
   assert.doesNotMatch(persisted, new RegExp(recoveryCodes[0]));
   assert.throws(() => createTotpService({ store, encryptionKey: 'short', issuer: 'App' }), { code: 'CRYPTO_INVALID_KEY' });
+  for (const name of ['maxAttempts', 'lockoutSeconds', 'enrolmentTtlSeconds']) {
+    for (const value of [NaN, Infinity, 0, -1, 1.5, '5']) {
+      assert.throws(() => createTotpService({ store, encryptionKey: 'totp-encryption-key-0123', issuer: 'App', [name]: value }), { code: 'AUTH_INVALID_TOTP_CONFIG' }, `${name}=${value}`);
+    }
+  }
 });
 
 test('TOTP codes cannot be replayed and expire', async () => {
@@ -170,6 +175,18 @@ test('recovery codes work once and can be replaced', async () => {
   await assert.rejects(totp.verifyRecoveryCode({ subject: 'u1', code: replaced.recoveryCodes[1] }), { code: 'AUTH_MFA_NOT_ENROLLED' });
 });
 
+// Stands in for the challenge a server keeps in the browser session.
+function signed(credential) {
+  const json = credential?.response?.clientDataJSON;
+  let expectedChallenge = 'session-challenge';
+  try {
+    expectedChallenge = JSON.parse(Buffer.from(json, 'base64url').toString()).challenge;
+  } catch {
+    // Malformed responses keep the placeholder.
+  }
+  return { credential, expectedChallenge };
+}
+
 function passkeySetup(options = {}) {
   const context = setup();
   const passkeys = createPasskeyService({ ...context, rpId: 'example.com', rpName: 'App', origins: ['https://app.example.com'], ...options });
@@ -180,14 +197,14 @@ async function registered(options, authenticatorOptions) {
   const context = passkeySetup(options);
   const authenticator = createAuthenticator(authenticatorOptions);
   const creation = await context.passkeys.startRegistration({ subject: 'u1', userName: 'ada' });
-  await context.passkeys.finishRegistration({ subject: 'u1', credential: authenticator.create(creation), name: 'Laptop' });
+  await context.passkeys.finishRegistration({ subject: 'u1', ...signed(authenticator.create(creation)), name: 'Laptop' });
   return { ...context, authenticator };
 }
 
 for (const algorithm of ['ES256', 'RS256', 'EdDSA']) {
   test(`passkey registration and sign-in with ${algorithm}`, async () => {
     const { passkeys, authenticator } = await registered({}, { algorithm });
-    const result = await passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication()) });
+    const result = await passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication())) });
     assert.deepEqual([result.subject, result.methods, result.mfa, result.passkey.name], ['u1', ['hwk'], true, 'Laptop']);
     assert.deepEqual((await passkeys.list({ subject: 'u1' })).map(({ id }) => id), [authenticator.id]);
   });
@@ -197,11 +214,11 @@ test('passkey responses cannot be replayed and challenges expire', async () => {
   const { passkeys, authenticator, clock } = await registered();
   const invalid = { code: 'AUTH_INVALID_PASSKEY' };
   const credential = authenticator.get(await passkeys.startAuthentication());
-  await passkeys.finishAuthentication({ credential });
-  await assert.rejects(passkeys.finishAuthentication({ credential }), invalid);
+  await passkeys.finishAuthentication({ ...signed(credential) });
+  await assert.rejects(passkeys.finishAuthentication({ ...signed(credential) }), invalid);
   const late = authenticator.get(await passkeys.startAuthentication());
   clock.time += 300_000;
-  await assert.rejects(passkeys.finishAuthentication({ credential: late }), invalid);
+  await assert.rejects(passkeys.finishAuthentication({ ...signed(late) }), invalid);
 });
 
 test('passkey authentication binds the browser challenge', async () => {
@@ -223,12 +240,17 @@ test('passkey authentication binds the browser challenge', async () => {
     passkeys.finishAuthentication({ credential, expectedChallenge: 'a-different-challenge' }),
     { code: 'AUTH_INVALID_PASSKEY' }
   );
+  for (const expectedChallenge of [undefined, '']) {
+    await assert.rejects(passkeys.finishAuthentication({ credential, expectedChallenge }), { code: 'AUTH_INVALID_PASSKEY' });
+  }
+  const registration = createAuthenticator().create(await passkeys.startRegistration({ subject: 'u1', userName: 'ada' }));
+  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', credential: registration, expectedChallenge: undefined }), { code: 'AUTH_INVALID_PASSKEY' });
   assert.equal((await passkeys.finishAuthentication({ credential, expectedChallenge: options.challenge })).subject, 'u1');
 });
 
 test('passkey sign-in rejects responses for another origin, site, operation or user', async () => {
   const { passkeys, authenticator } = await registered();
-  const attempt = async (overrides, options) => passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication(options), overrides) });
+  const attempt = async (overrides, options) => passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication(options), overrides)) });
   const invalid = { code: 'AUTH_INVALID_PASSKEY' };
   const cases = {
     origin: { client: { origin: 'https://app.example.com.evil.test' } },
@@ -250,18 +272,18 @@ test('passkey sign-in rejects responses for another origin, site, operation or u
 
   const stranger = createAuthenticator();
   stranger.create({ user: { id: 'eA' }, challenge: 'eA' });
-  await assert.rejects(passkeys.finishAuthentication({ credential: stranger.get(await passkeys.startAuthentication()) }), invalid);
+  await assert.rejects(passkeys.finishAuthentication({ ...signed(stranger.get(await passkeys.startAuthentication())) }), invalid);
   const forged = authenticator.get(await passkeys.startAuthentication());
   forged.response.signature = Buffer.alloc(70, 1).toString('base64url');
-  await assert.rejects(passkeys.finishAuthentication({ credential: forged }), invalid);
+  await assert.rejects(passkeys.finishAuthentication({ ...signed(forged) }), invalid);
   for (const credential of [undefined, {}, { response: {} }, { response: { clientDataJSON: 'bm90IGpzb24' } }]) {
-    await assert.rejects(passkeys.finishAuthentication({ credential }), invalid);
+    await assert.rejects(passkeys.finishAuthentication({ ...signed(credential) }), invalid);
   }
 });
 
 test('a passkey counter going backwards is refused', async () => {
   const { passkeys, authenticator } = await registered();
-  const attempt = async (counter) => passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication(), { auth: { counter } }) });
+  const attempt = async (counter) => passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication(), { auth: { counter } })) });
   await attempt(5);
   await assert.rejects(attempt(5), { code: 'AUTH_PASSKEY_CLONED' });
   await assert.rejects(attempt(0), { code: 'AUTH_PASSKEY_CLONED' });
@@ -271,7 +293,7 @@ test('a passkey counter going backwards is refused', async () => {
 test('synced passkeys without a counter keep working and are reported as software keys', async () => {
   const { passkeys, authenticator } = await registered({}, { flags: 0x1d });
   for (let index = 0; index < 2; index += 1) {
-    const result = await passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication(), { auth: { counter: 0 } }) });
+    const result = await passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication(), { auth: { counter: 0 } })) });
     assert.deepEqual(result.methods, ['swk']);
   }
 });
@@ -280,23 +302,23 @@ test('passkey registration is bound to the user and cannot be repeated', async (
   const { passkeys, authenticator } = await registered();
   const options = await passkeys.startRegistration({ subject: 'u1', userName: 'ada' });
   assert.deepEqual(options.excludeCredentials.map(({ id }) => id), [authenticator.id]);
-  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', credential: authenticator.create(options) }), { code: 'AUTH_PASSKEY_EXISTS' });
+  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', ...signed(authenticator.create(options)) }), { code: 'AUTH_PASSKEY_EXISTS' });
   const other = await passkeys.startRegistration({ subject: 'u2', userName: 'bob' });
   assert.notEqual(other.user.id, options.user.id);
-  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', credential: createAuthenticator().create(other) }), { code: 'AUTH_INVALID_PASSKEY' });
+  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', ...signed(createAuthenticator().create(other)) }), { code: 'AUTH_INVALID_PASSKEY' });
 
   const broken = createAuthenticator().create(await passkeys.startRegistration({ subject: 'u1', userName: 'ada' }));
   broken.response.attestationObject = 'oA';
-  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', credential: broken }), { code: 'AUTH_INVALID_PASSKEY' });
+  await assert.rejects(passkeys.finishRegistration({ subject: 'u1', ...signed(broken) }), { code: 'AUTH_INVALID_PASSKEY' });
 
   assert.equal(await passkeys.remove({ subject: 'u2', id: authenticator.id }), false);
   assert.equal(await passkeys.remove({ subject: 'u1', id: authenticator.id }), true);
-  await assert.rejects(passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication()) }), { code: 'AUTH_INVALID_PASSKEY' });
+  await assert.rejects(passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication())) }), { code: 'AUTH_INVALID_PASSKEY' });
 });
 
 test('without required user verification a passkey is one factor', async () => {
   const { passkeys, authenticator } = await registered({ userVerification: 'preferred' });
-  const result = await passkeys.finishAuthentication({ credential: authenticator.get(await passkeys.startAuthentication(), { auth: { flags: 0x01 } }) });
+  const result = await passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication(), { auth: { flags: 0x01 } })) });
   assert.equal(result.mfa, false);
   for (const origins of [[], ['https://evil.test'], ['https://notexample.com'], ['https://app.example.com/'], ['nonsense']]) {
     assert.throws(() => passkeySetup({ origins }), { code: 'AUTH_INVALID_PASSKEY_CONFIG' });

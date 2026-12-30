@@ -147,7 +147,7 @@ export async function smoke(): Promise<void> {
   await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: 'user-1' });
   const { recoveryCodes } = await createTotpService({ store, encryptionKey: secret, issuer: 'App' }).confirmEnrolment({ subject: 'user-1', code: '123456' });
   const passkeys = createPasskeyService({ store, rpId: 'example.com', rpName: 'App', origins: ['https://example.com'] });
-  const userVerified: boolean = (await passkeys.finishAuthentication({ credential: {} })).userVerified;
+  const userVerified: boolean = (await passkeys.finishAuthentication({ credential: {}, expectedChallenge: 'server-session-challenge' })).userVerified;
   const oidc = createOidcClient({ issuer: 'https://accounts.google.com', clientId: 'id', redirectUri: 'https://example.com/callback', store });
   const { identity } = await oidc.finish({ params: new URLSearchParams(), expectedState: undefined });
   await createIdentityLinker({ store, profiles }).resolve(identity);

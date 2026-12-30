@@ -68,11 +68,11 @@ function importKey(jwk) {
  *
  * Challenges are random, stored hashed, expire, and are deleted when read, so
  * a response cannot be replayed. Keep the challenge in the browser session too
- * and pass the server-session-bound value back as `expectedChallenge` on
- * `finish*()`, so nobody can substitute or replay it in another browser.
- * The browser must not be allowed to choose this value freely. Origin and relying-party id are checked on
- * every response, which is what makes passkeys phishing-resistant: list only
- * origins you control. A signature counter that goes backwards is refused as a
+ * and pass the server-session-bound value back as `expectedChallenge`, which
+ * `finish*()` require, so nobody can substitute or replay it in another
+ * browser. The browser must not be allowed to choose this value freely. Origin
+ * and relying-party id are checked on every response, which is what makes
+ * passkeys phishing-resistant: list only origins you control. A signature counter that goes backwards is refused as a
  * cloned authenticator. Attestation is requested as `none` and not verified:
  * the service proves possession of a key, not the make of the authenticator.
  *
@@ -117,22 +117,15 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     if (!origins.includes(clientData.origin) || clientData.crossOrigin === true) {
       throw invalid('Passkey response comes from an unexpected origin');
     }
-    if (expectedChallenge !== undefined) {
-      if (typeof expectedChallenge !== 'string' || !/^[A-Za-z0-9_-]+$/.test(expectedChallenge)) {
-        throw invalid('Passkey browser challenge is missing or malformed');
-      }
-      if (typeof clientData.challenge !== 'string') {
-        throw invalid('Passkey browser challenge is missing or malformed');
-      }
-      const actual = Buffer.from(clientData.challenge, 'base64url');
-      const expected = Buffer.from(expectedChallenge, 'base64url');
-      if (actual.length === 0 || !sameBytes(actual, expected)) {
-        throw invalid('Passkey browser challenge does not match');
-      }
+    if (typeof expectedChallenge !== 'string' || !/^[A-Za-z0-9_-]+$/.test(expectedChallenge) || typeof clientData.challenge !== 'string') {
+      throw invalid('Passkey browser challenge is missing or malformed');
     }
-    const record = typeof clientData.challenge === 'string' && clientData.challenge.length > 0
-      ? await store.take(challengeKey(clientData.challenge))
-      : undefined;
+    const actual = Buffer.from(clientData.challenge, 'base64url');
+    const expected = Buffer.from(expectedChallenge, 'base64url');
+    if (actual.length === 0 || !sameBytes(actual, expected)) {
+      throw invalid('Passkey browser challenge does not match');
+    }
+    const record = await store.take(challengeKey(clientData.challenge));
     if (record?.value.type !== type) {
       throw invalid('Passkey challenge is unknown, expired or already used');
     }
@@ -192,7 +185,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     },
 
     /**
-     * @param {{subject: string, credential: PublicKeyCredentialJson|any, name?: string, expectedChallenge?: string}} input `subject` is the signed-in user.
+     * @param {{subject: string, credential: PublicKeyCredentialJson|any, name?: string, expectedChallenge: string}} input `subject` is the signed-in user.
      * @returns {Promise<PasskeySummary>}
      */
     async finishRegistration({ subject, credential, name, expectedChallenge }) {
@@ -255,7 +248,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     },
 
     /**
-     * @param {{credential: PublicKeyCredentialJson|any, expectedChallenge?: string}} input
+     * @param {{credential: PublicKeyCredentialJson|any, expectedChallenge: string}} input
      * @returns {Promise<{subject: string, passkey: PasskeySummary, userVerified: boolean, methods: string[], mfa: boolean}>}
      *   Pass `methods` and `mfa` to `createAuthenticationClaims()`.
      */

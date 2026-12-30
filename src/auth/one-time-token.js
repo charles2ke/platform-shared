@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createAuditor } from '../shared/audit.js';
-import { createError } from '../shared/errors.js';
+import { createError, PlatformError } from '../shared/errors.js';
 import { assertRecordStore, hashKey, updateRecord } from '../shared/record-store.js';
 
 export const ONE_TIME_TOKEN_PURPOSE = Object.freeze({
@@ -27,7 +27,8 @@ const DEFAULT_TTL_SECONDS = {
  * Tokens are 256 random bits. Only a SHA-256 hash bound to the purpose is
  * stored, so a database leak yields no usable link, a token for one purpose is
  * worthless for another. `consume()` deletes the current grant atomically, so
- * of any number of concurrent uses one wins.
+ * of any number of concurrent uses one wins. `redeem()` claims the grant the same
+ * way, but gives it back when the work it guards is rejected.
  * Unknown, expired, used and wrong-purpose tokens all fail identically.
  *
  * Issuing a token invalidates the subject's earlier ones for that purpose.
@@ -56,7 +57,9 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
 
   /** Invalidates every outstanding token of a subject for one purpose. @param {{purpose: string, subject: string}} input @returns {Promise<number>} */
   async function revoke({ purpose, subject }) {
-    return Number(Boolean(await store.take(currentFor(purpose, subject))));
+    const current = await store.take(currentFor(purpose, subject));
+    // A claimed token is already being used, so this cannot stop that use.
+    return Number(Boolean(current && !current.value.claimed));
   }
 
   async function currentGrant(purpose, token) {
@@ -66,7 +69,7 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
       return undefined;
     }
     const current = await store.get(currentFor(purpose, lookup.value.subject));
-    return current?.value?.tokenKey === key ? current : undefined;
+    return current?.value?.tokenKey === key && !current.value.claimed ? current : undefined;
   }
 
   return {
@@ -116,6 +119,42 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
         }
         return toGrant(record);
       }, { describe: ({ subject }) => ({ target: subject }) });
+    },
+
+    /**
+     * Uses the token up only if `task` succeeds. The token is claimed first, so
+     * concurrent uses still have one winner. A `PlatformError` from `task` gives
+     * it back, unless it was revoked or reissued meanwhile; `task` must throw
+     * one only when it did not complete. Other failures may have half
+     * completed, so the token stays used.
+     * @template T
+     * @param {{purpose: string, token: any}} input
+     * @param {(grant: OneTimeTokenGrant) => Promise<T>} task
+     * @returns {Promise<T>}
+     */
+    async redeem({ purpose, token }, task) {
+      const { grant, record } = await auditor.run({ action: 'auth.one-time-token.consume', details: { purpose } }, async () => {
+        const record = await currentGrant(purpose, token);
+        const grant = toGrant(record);
+        if (!await store.replace(record.key, { ...record.value, claimed: true }, { version: record.version, expiresAt: record.expiresAt })) {
+          toGrant(undefined);
+        }
+        return { grant, record };
+      }, { describe: ({ grant }) => ({ target: grant.subject }) });
+      const claimed = { version: record.version + 1 };
+      let result;
+      try {
+        result = await task(grant);
+      } catch (error) {
+        if (error instanceof PlatformError) {
+          // Best effort: the caller needs the original error either way.
+          await store.replace(record.key, record.value, { ...claimed, expiresAt: record.expiresAt }).catch(() => false);
+        }
+        throw error;
+      }
+      // A claimed token is unusable, so failing to delete it is harmless.
+      await store.delete(record.key, claimed).catch(() => false);
+      return result;
     },
 
     revoke

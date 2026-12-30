@@ -80,6 +80,9 @@ const generateRecoveryCodes = () => Array.from({ length: RECOVERY_CODE_COUNT }, 
  * @param {{store: import('../shared/record-store.js').RecordStore, encryptionKey: string, issuer: string, maxAttempts?: number, lockoutSeconds?: number, enrolmentTtlSeconds?: number, audit?: import('../shared/audit.js').AuditSinkLike, now?: () => number}} options
  */
 export function createTotpService({ store, encryptionKey, issuer, maxAttempts = 5, lockoutSeconds = 900, enrolmentTtlSeconds = 600, audit, now = () => Date.now() }) {
+  if (![maxAttempts, lockoutSeconds, enrolmentTtlSeconds].every((value) => Number.isSafeInteger(value) && value > 0)) {
+    throw createError('AUTH_INVALID_TOTP_CONFIG', 'maxAttempts, lockoutSeconds and enrolmentTtlSeconds must be positive whole numbers', { status: 500 });
+  }
   assertRecordStore(store);
   if (typeof issuer !== 'string' || issuer.length === 0) {
     throw createError('AUTH_INVALID_TOTP_CONFIG', 'TOTP needs an issuer name', { status: 500 });
