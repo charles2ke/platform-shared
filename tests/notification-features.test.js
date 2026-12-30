@@ -459,7 +459,7 @@ test('permanent failures skip retries only when asked to', async () => {
   assert.deepEqual(strict.queued, [['push']]);
 });
 
-test('a failed dead-letter handoff during exception retry preserves the lease and continues the batch', async (t) => {
+test('a failed dead-letter handoff during exception retry retains the entry and continues the batch', async (t) => {
   for (const unsupported of [false, true]) {
     await t.test(unsupported ? 'scheduler cannot requeue' : 'retry limit reached', async () => {
       const { store, adapters } = setup();
@@ -474,6 +474,7 @@ test('a failed dead-letter handoff during exception retry preserves the lease an
         scheduler,
         adapters,
         maxScheduleAttempts: unsupported ? 3 : 1,
+        retryDelayMs: 1_000,
         preferences: { get: async (id) => {
           if (failedPreferences && id === 'bad') {
             throw new Error('preferences unavailable');
@@ -529,7 +530,8 @@ test('a failed dead-letter handoff retains an in-memory scheduled entry', async 
   assert.equal(result.pending, 1);
   assert.deepEqual((await service.listScheduled()).map(({ notification, attempts }) => [notification.id, attempts]), [['n1', 0]]);
   failedHandoff = false;
-  assert.equal((await service.dispatchScheduled({ now: NOON })).deadLettered, 1);
+  assert.equal((await service.dispatchScheduled({ now: NOON })).processed, 0);
+  assert.equal((await service.dispatchScheduled({ now: NOON + 60_000 })).deadLettered, 1);
   assert.equal(records[0].notification.id, 'n1');
   assert.equal((await service.listScheduled()).length, 0);
 });

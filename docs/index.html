@@ -323,6 +323,9 @@ await profiles.update(id, { timezone: 'Africa/Nairobi' }, { principal });</code>
     <div class="card">
       <h3>Public-key tokens</h3>
       <p>ES256/RS256 keyrings with <code>createJwksHandler()</code> and <code>createRemoteJwks()</code> let other services verify without the secret.</p>
+      <p>Remote JWKS cache and cooldown durations must be finite, non-negative seconds whose millisecond
+      values fit JavaScript's Date range. Invalid durations throw <code>AUTH_INVALID_JWKS_CONFIG</code>
+      at construction; zero and fractional seconds are supported.</p>
     </div>
     <div class="card">
       <h3>Sessions</h3>
@@ -417,6 +420,9 @@ const next = await profiles.search({ query: 'charles', limit: 20, cursor: page.n
       <h3>Resilience</h3>
       <p>Exponential backoff (<code>retryDelayMs * factor ** (attempts - 1)</code>, capped),
       per-channel retry of partial failures, dead-letter capture, and <code>replayDeadLetters()</code>.</p>
+      <p>Failed dead-letter writes retain pending channels with the configured retry delay and unchanged
+      attempt count. Leasing schedulers need <code>requeue()</code> to persist the narrowed entry;
+      otherwise the lease stays unacknowledged. Unleased schedulers can fall back to <code>enqueue()</code>.</p>
     </div>
     <div class="card">
       <h3>No double sends</h3>

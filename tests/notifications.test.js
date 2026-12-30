@@ -353,7 +353,8 @@ test('requeues an entry when a non-leasing scheduler dead-letter handoff fails',
   assert.equal(entries.length, 1);
 
   failedHandoff = false;
-  const recovered = await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') });
+  assert.equal((await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') })).processed, 0);
+  const recovered = await service.dispatchScheduled({ now: new Date('2026-01-01T00:01:00Z') });
   assert.equal(recovered.deadLettered, 1);
   assert.equal(records[0].notification.id, 'push-requeue');
   assert.equal(entries.length, 0);

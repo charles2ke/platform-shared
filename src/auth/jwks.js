@@ -58,6 +58,8 @@ export function keyringFromJwks(jwks) {
  * when the token names an unknown key, at most once per `cooldownSeconds` so
  * made-up key ids cannot flood the issuer. Refreshes also respect the cooldown
  * after cache expiry; an expired cache fails closed until a retry is allowed.
+ * `cacheSeconds` and `cooldownSeconds` must be finite, non-negative numbers
+ * whose millisecond values do not overflow JavaScript's Date range.
  * `verifyToken()` stays synchronous:
  * `verifyToken(token, { keyring: await jwks.keyringFor(token), issuer, audience })`.
  *
@@ -66,6 +68,16 @@ export function keyringFromJwks(jwks) {
  */
 export function createRemoteJwks({ url, fetchImpl, cacheSeconds = 600, cooldownSeconds = 30, timeoutMs, now = () => Date.now() }) {
   const href = assertSecureUrl(url, 'JWKS url');
+  const maxMilliseconds = 8_640_000_000_000_000;
+  for (const [name, seconds] of [['cacheSeconds', cacheSeconds], ['cooldownSeconds', cooldownSeconds]]) {
+    if (typeof seconds !== 'number'
+      || !Number.isFinite(seconds)
+      || seconds < 0
+      || !Number.isFinite(seconds * 1000)
+      || seconds * 1000 > maxMilliseconds) {
+      throw createError('AUTH_INVALID_JWKS_CONFIG', `${name} must be a finite, non-negative number that is not overflowing`, { status: 500 });
+    }
+  }
   /** @type {Keyring|undefined} */
   let keyring;
   let fetchedAt = -Infinity;

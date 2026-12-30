@@ -425,16 +425,26 @@ export class NotificationService {
         }
       }
       if (deadLetterFailure) {
+        const scheduledAt = nowDate.getTime() + this.retryDelayFor((retainedEntry.attempts ?? 0) + 1);
+        retainedEntry = { ...retainedEntry, scheduledAt, scheduledFor: new Date(scheduledAt).toISOString() };
         if (!this.scheduler) {
           retryEntries.push(retainedEntry);
-        } else if (entry.leaseId === undefined && typeof this.scheduler.requeue === 'function') {
+        } else {
           try {
-            await this.scheduler.requeue(
-              retainedEntry.notification,
-              new Date(retainedEntry.scheduledAt ?? entry.scheduledAt ?? entry.scheduledFor),
-              retainedEntry.attempts ?? entry.attempts ?? 0,
-              entry.leaseId
-            );
+            if (typeof this.scheduler.requeue === 'function') {
+              await this.scheduler.requeue(
+                retainedEntry.notification,
+                new Date(retainedEntry.scheduledFor),
+                retainedEntry.attempts ?? 0,
+                entry.leaseId
+              );
+            } else if (entry.leaseId === undefined && typeof this.scheduler.enqueue === 'function') {
+              await this.scheduler.enqueue(
+                retainedEntry.notification,
+                new Date(retainedEntry.scheduledFor),
+                retainedEntry.attempts ?? 0
+              );
+            }
           } catch (requeueError) {
             this.logger.warn('Scheduled notification could not be requeued after a dead-letter handoff failed', {
               notificationId: entry.notification?.id,

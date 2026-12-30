@@ -88,6 +88,31 @@ test('JWKS exposes public members only and round-trips', async () => {
   assert.throws(() => keyringFromJwks({ keys: [] }), { code: 'AUTH_INVALID_JWKS' });
 });
 
+test('remote JWKS rejects invalid cache and cooldown timing', () => {
+  for (const [name, values] of Object.entries({
+    cacheSeconds: [NaN, Infinity, -Infinity, -1, Number.MAX_VALUE, 8_640_000_000_001, '60', Symbol('cache')],
+    cooldownSeconds: [NaN, Infinity, -Infinity, -1, Number.MAX_VALUE, 8_640_000_000_001, '30', Symbol('cooldown')]
+  })) {
+    for (const value of values) {
+      assert.throws(
+        () => createRemoteJwks({ url: 'https://auth.example.com/jwks', [name]: value }),
+        { code: 'AUTH_INVALID_JWKS_CONFIG' },
+        `${name}: ${String(value)}`
+      );
+    }
+  }
+  assert.doesNotThrow(() => createRemoteJwks({
+    url: 'https://auth.example.com/jwks',
+    cacheSeconds: 0.001,
+    cooldownSeconds: 0
+  }));
+  assert.doesNotThrow(() => createRemoteJwks({
+    url: 'https://auth.example.com/jwks',
+    cacheSeconds: 0,
+    cooldownSeconds: 8_640_000_000_000
+  }));
+});
+
 test('remote JWKS caches, follows rotation and limits refetching', async () => {
   let time = 0;
   let fetches = 0;

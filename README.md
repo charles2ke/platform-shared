@@ -72,6 +72,7 @@ examples/          Integration stubs for social, travel, workout, and basa
 - `listScheduled()` returns pending entries and `cancelScheduled(notificationId)` drops queued deliveries (trip cancelled, workout completed early); injected schedulers must implement `list()` and `cancel()` for these.
 - Partial failures are retried per channel: only the channels that failed are re-queued (`result.retryChannels`), so delivered channels are never sent twice. Set `retryPartialFailures: false` to keep the previous behavior.
 - A `deadLetterStore` (see `DeadLetterStore` / `InMemoryDeadLetterQueue`) persists `{ notification, attempts, reason, channels, failedAt }` records for exhausted retries so failures can be inspected and replayed with `replayDeadLetters()`.
+- If a dead-letter write fails, pending channels are retained with the configured retry delay, preserving their attempt count. Leasing schedulers need `requeue()` to persist the narrowed entry safely; without it the lease is left unacknowledged. Unleased schedulers can recover through `enqueue()` when `requeue()` is unavailable.
 - Enforces the shared access policy on `send()`, `schedule()`, `listScheduled()`, `cancelScheduled()`, and `dispatchScheduled()` when `policy` is supplied.
 - Defines a `ChannelAdapter` interface and ships `MockChannelAdapter` for default/local provider behavior.
 
@@ -462,6 +463,8 @@ const payload = verifyToken(token, { keyring: await jwks.keyringFor(token), issu
 ```
 
 A keyring may mix HS256, ES256 and RS256 keys. Each key works with one algorithm only, and HS256 secrets never appear in the JWKS. Always check `audience`: every service can now verify every token.
+
+`createRemoteJwks()` requires finite, non-negative `cacheSeconds` and `cooldownSeconds` whose millisecond values fit JavaScript's Date range; invalid durations throw `AUTH_INVALID_JWKS_CONFIG` at construction. Zero and fractional seconds are supported.
 
 ### Verify emails and reset passwords
 
