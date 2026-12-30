@@ -413,6 +413,32 @@ test('secure accounts password reset rejects a concurrent password CAS winner', 
   assert.equal((await accountStore.findById('u-reset-race')).passwordHash, concurrentHash);
 });
 
+test('secure accounts reject reset grants and MFA challenges issued against an old password', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const passwordOptions = { cost: 2 ** 10 };
+  const accountStore = new InMemoryAccountStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions });
+
+  await app.register({ id: 'u-stale-reset', email: 'stale@example.com', password: 'old password' });
+  const verification = email.deliveries.at(-1).message.body.split('#')[1];
+  await app.verifyEmail(verification);
+  const beforeReset = await accountStore.findById('u-stale-reset');
+  await app.requestPasswordReset('stale@example.com');
+  const staleReset = email.deliveries.at(-1).message.body.split('#')[1];
+  const externallyChangedHash = await hashPassword('external password', passwordOptions);
+  assert.equal(await accountStore.updatePasswordHash('u-stale-reset', beforeReset.passwordHash, externallyChangedHash), true);
+
+  await assert.rejects(app.resetPassword({ token: staleReset, password: 'reset password' }), { code: 'AUTH_PASSWORD_RESET_STALE' });
+  assert.equal((await accountStore.findById('u-stale-reset')).passwordHash, externallyChangedHash);
+
+  await app.requestPasswordReset('stale@example.com');
+  const currentReset = email.deliveries.at(-1).message.body.split('#')[1];
+  await app.resetPassword({ token: currentReset, password: 'final password' });
+  await assert.rejects(app.resetPassword({ token: staleReset, password: 'another password' }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+});
+
 test('secure accounts example covers verification, MFA, passkeys, sessions, reset and digests', async () => {
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });

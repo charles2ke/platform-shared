@@ -10,6 +10,7 @@ import {
 } from '../src/auth/index.js';
 import { decodeCbor } from '../src/auth/cbor.js';
 import { InMemoryAuditSink, InMemoryRecordStore } from '../src/shared/index.js';
+import { hashKey } from '../src/shared/record-store.js';
 import { createAuthenticator } from './helpers/authenticator.js';
 
 const RESET = ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET;
@@ -205,7 +206,7 @@ for (const algorithm of ['ES256', 'RS256', 'EdDSA']) {
   test(`passkey registration and sign-in with ${algorithm}`, async () => {
     const { passkeys, authenticator } = await registered({}, { algorithm });
     const result = await passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication())) });
-    assert.deepEqual([result.subject, result.methods, result.mfa, result.passkey.name], ['u1', ['hwk'], true, 'Laptop']);
+    assert.deepEqual([result.subject, result.methods, result.mfa, result.passkey.name], ['u1', ['passkey'], true, 'Laptop']);
     assert.deepEqual((await passkeys.list({ subject: 'u1' })).map(({ id }) => id), [authenticator.id]);
   });
 }
@@ -290,12 +291,33 @@ test('a passkey counter going backwards is refused', async () => {
   await attempt(6);
 });
 
-test('synced passkeys without a counter keep working and are reported as software keys', async () => {
+test('synced passkeys without a counter keep working and use the generic passkey method', async () => {
   const { passkeys, authenticator } = await registered({}, { flags: 0x1d });
   for (let index = 0; index < 2; index += 1) {
     const result = await passkeys.finishAuthentication({ ...signed(authenticator.get(await passkeys.startAuthentication(), { auth: { counter: 0 } })) });
-    assert.deepEqual(result.methods, ['swk']);
+    assert.deepEqual(result.methods, ['passkey']);
   }
+});
+
+test('passkey TTL configuration is positive and removal cannot delete a replaced record', async () => {
+  for (const challengeTtlSeconds of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => passkeySetup({ challengeTtlSeconds }), { code: 'AUTH_INVALID_PASSKEY_CONFIG' });
+  }
+
+  const { passkeys, store, authenticator } = await registered();
+  const key = `passkey:${hashKey(authenticator.id)}`;
+  const original = await store.get(key);
+  const replace = store.replace.bind(store);
+  let raced = false;
+  store.delete = async (target, options) => {
+    if (!raced && target === key) {
+      raced = true;
+      await replace(key, { ...original.value, subject: 'u2' }, { version: original.version });
+    }
+    return InMemoryRecordStore.prototype.delete.call(store, target, options);
+  };
+  assert.equal(await passkeys.remove({ subject: 'u1', id: authenticator.id }), false);
+  assert.equal((await store.get(key)).value.subject, 'u2');
 });
 
 test('passkey registration is bound to the user and cannot be repeated', async () => {

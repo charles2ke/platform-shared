@@ -87,6 +87,48 @@ test('expired JWKS caches respect the cooldown and share an in-flight refresh', 
   assert.equal(fetches, 2, 'a successful refresh also starts a cooldown for later expiry');
 });
 
+test('unknown-key JWKS refreshes are shared even when the cached keyring is fresh', async () => {
+  let time = 0;
+  let fetches = 0;
+  let releaseRefresh;
+  let refreshStarted;
+  const firstPair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const secondPair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const oldPublisher = createJwtKeyring({ keys: [{ id: 'key-1', privateKey: firstPair.privateKey }] });
+  const newPublisher = createJwtKeyring({ keys: [
+    { id: 'key-1', privateKey: firstPair.privateKey },
+    { id: 'key-2', privateKey: secondPair.privateKey }
+  ] });
+  const knownToken = issueToken({ subject: 'user-1', keyring: oldPublisher });
+  const newKeyToken = issueToken({ subject: 'user-1', keyring: createJwtKeyring({ keys: [{ id: 'key-2', privateKey: secondPair.privateKey }] }) });
+  const remote = createRemoteJwks({
+    url: 'https://auth.example.com/jwks',
+    cacheSeconds: 60,
+    cooldownSeconds: 5,
+    now: () => time,
+    fetchImpl: async () => {
+      fetches += 1;
+      if (fetches > 1) {
+        refreshStarted();
+        await new Promise((resolve) => { releaseRefresh = resolve; });
+      }
+      return jsonResponse((fetches === 1 ? oldPublisher : newPublisher).toJwks());
+    }
+  });
+
+  await remote.keyringFor(knownToken);
+  time = 5_000;
+  const started = new Promise((resolve) => { refreshStarted = resolve; });
+  const first = remote.keyringFor(newKeyToken);
+  await started;
+  const second = remote.keyringFor(newKeyToken);
+  releaseRefresh();
+  const [firstKeyring, secondKeyring] = await Promise.all([first, second]);
+  assert.strictEqual(firstKeyring, secondKeyring);
+  assert.deepEqual(firstKeyring.keyIds, ['key-1', 'key-2']);
+  assert.equal(fetches, 2);
+});
+
 test('failed JWKS refreshes are cooled down and retried after the cooldown', async () => {
   let time = 0;
   let fetches = 0;

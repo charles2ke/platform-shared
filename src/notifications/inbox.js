@@ -76,15 +76,25 @@ export function createInbox({ store, retentionSeconds = 90 * 86_400, now = () =>
       }
       const after = decodeCursor(cursor);
       const groups = unreadOnly ? [false] : [false, true];
-      const pages = await Promise.all(groups.map((read) => store.list({ group: groupFor(recipientId, read), descending: true, limit: limit + 1, after })));
+      const records = [];
+      for (const read of groups) {
+        for await (const record of iterateRecords(store, {
+          group: groupFor(recipientId, read),
+          descending: true,
+          after,
+          limit: limit + 1
+        })) {
+          records.push(record);
+        }
+      }
       // An item marked read between the two queries shows up in both.
-      const records = [...new Map(pages.flat().map((record) => [record.key, record])).values()]
+      const accumulated = [...new Map(records.map((record) => [record.key, record])).values()]
         .sort((a, b) => b.order - a.order || (a.key < b.key ? 1 : -1));
-      const page = records.slice(0, limit);
+      const page = accumulated.slice(0, limit);
       const last = page.at(-1);
       return {
         items: page.map(({ value }) => value),
-        nextCursor: records.length > limit && last ? Buffer.from(JSON.stringify([last.order, last.key])).toString('base64url') : undefined
+        nextCursor: accumulated.length > limit && last ? Buffer.from(JSON.stringify([last.order, last.key])).toString('base64url') : undefined
       };
     },
 

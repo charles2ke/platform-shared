@@ -20,6 +20,52 @@ test('in-memory record store meets the contract', () => assertRecordStoreContrac
 
 test('Mongo record store meets the contract', () => assertRecordStoreContract((options) => new MongoRecordStore({ collection: createFakeCollection(), encryptionKey, ...options })));
 
+test('Mongo record store uses Unicode-safe prefix ranges and zero limits', async () => {
+  const collection = createFakeCollection();
+  let findFilter;
+  const originalFind = collection.find.bind(collection);
+  collection.find = (filter, options) => {
+    findFilter = filter;
+    return originalFind(filter);
+  };
+  const store = new MongoRecordStore({ collection, encryptionKey });
+  await store.insert('😀-one', 1);
+  await store.insert('😀-two', 2);
+  await store.insert('😁-other', 3);
+
+  assert.deepEqual((await store.list({ prefix: '😀', limit: 0 })).map(({ key }) => key), []);
+  assert.deepEqual((await store.list({ prefix: '😀' })).map(({ key }) => key), ['😀-one', '😀-two']);
+  assert.deepEqual(findFilter.$and[0].key, { $gte: '😀', $lt: '😁' });
+});
+
+test('Mongo record store propagates the resilience abort signal', async () => {
+  const collection = createFakeCollection();
+  const seen = [];
+  for (const method of ['findOne', 'insertOne', 'updateOne', 'findOneAndDelete', 'deleteOne', 'countDocuments']) {
+    const original = collection[method].bind(collection);
+    collection[method] = async (...args) => {
+      seen.push([method, args.at(-1)?.signal]);
+      return original(...args);
+    };
+  }
+  const originalFind = collection.find.bind(collection);
+  collection.find = (filter, options) => {
+    seen.push(['find', options?.signal]);
+    return originalFind(filter);
+  };
+
+  const store = new MongoRecordStore({ collection, encryptionKey, retry: { retries: 0 } });
+  await store.insert('signal', 1);
+  await store.get('signal');
+  await store.replace('signal', 2, { version: (await store.get('signal')).version });
+  await store.list({ prefix: 'sig' });
+  await store.count({ prefix: 'sig' });
+  await store.take('signal');
+
+  assert.equal(seen.length >= 7, true);
+  assert.ok(seen.every(([, signal]) => signal instanceof AbortSignal));
+});
+
 test('Mongo records are encrypted and bound to their key', async () => {
   const collection = createFakeCollection();
   const store = new MongoRecordStore({ collection, encryptionKey });

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createAuditor } from '../shared/audit.js';
-import { createError, PlatformError } from '../shared/errors.js';
+import { createError } from '../shared/errors.js';
 import { assertRecordStore, hashKey, updateRecord } from '../shared/record-store.js';
 
 export const ONE_TIME_TOKEN_PURPOSE = Object.freeze({
@@ -123,16 +123,17 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
 
     /**
      * Uses the token up only if `task` succeeds. The token is claimed first, so
-     * concurrent uses still have one winner. A `PlatformError` from `task` gives
-     * it back, unless it was revoked or reissued meanwhile; `task` must throw
-     * one only when it did not complete. Other failures may have half
-     * completed, so the token stays used.
+     * concurrent uses still have one winner. A failed task stays used by
+     * default: even a PlatformError can be thrown after partial side effects.
+     * Opt into restoring only for errors known to mean no protected work took
+     * place.
      * @template T
      * @param {{purpose: string, token: any}} input
      * @param {(grant: OneTimeTokenGrant) => Promise<T>} task
+     * @param {{restoreOnError?: (error: unknown, grant: OneTimeTokenGrant) => boolean|Promise<boolean>}} [options]
      * @returns {Promise<T>}
      */
-    async redeem({ purpose, token }, task) {
+    async redeem({ purpose, token }, task, { restoreOnError } = {}) {
       const { grant, record } = await auditor.run({ action: 'auth.one-time-token.consume', details: { purpose } }, async () => {
         const record = await currentGrant(purpose, token);
         const grant = toGrant(record);
@@ -146,7 +147,15 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
       try {
         result = await task(grant);
       } catch (error) {
-        if (error instanceof PlatformError) {
+        let shouldRestore = false;
+        if (restoreOnError) {
+          try {
+            shouldRestore = await restoreOnError(error, grant);
+          } catch {
+            shouldRestore = false;
+          }
+        }
+        if (shouldRestore) {
           // Best effort: the caller needs the original error either way.
           await store.replace(record.key, record.value, { ...claimed, expiresAt: record.expiresAt }).catch(() => false);
         }

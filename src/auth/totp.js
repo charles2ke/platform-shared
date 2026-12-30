@@ -242,7 +242,7 @@ export function createTotpService({ store, encryptionKey, issuer, maxAttempts = 
   };
 }
 
-const FACTORS = { pwd: 'knowledge', pin: 'knowledge', otp: 'possession', sms: 'possession', hwk: 'possession', swk: 'possession', recovery: 'possession' };
+const FACTORS = { pwd: 'knowledge', pin: 'knowledge', otp: 'possession', sms: 'possession', hwk: 'possession', swk: 'possession', passkey: 'possession', recovery: 'possession' };
 
 /**
  * Builds the `amr`, `acr` and `auth_time` claims for `issueTokenPair()`.

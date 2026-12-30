@@ -15,12 +15,17 @@ import { assertRecordStore, hashKey, iterateRecords, updateRecord } from '../sha
  * list is for people to read; `revocationStore` is what makes tokens stop
  * working, so guards must use the same one.
  *
- * @param {{store: import('../shared/record-store.js').RecordStore, revocationStore: {revokeSession: Function, flush?: () => Promise<unknown>}, audit?: import('../shared/audit.js').AuditSinkLike, now?: () => number}} options
+ * @param {{store: import('../shared/record-store.js').RecordStore, revocationStore: {revokeSession: Function, flush?: () => Promise<unknown>}, clockToleranceSeconds?: number, audit?: import('../shared/audit.js').AuditSinkLike, now?: () => number}} options
+ *   Set `clockToleranceSeconds` to the verifier's tolerance so session records
+ *   remain available while otherwise-valid tokens are within that grace period.
  */
-export function createSessionService({ store, revocationStore, audit, now = () => Date.now() }) {
+export function createSessionService({ store, revocationStore, clockToleranceSeconds = 0, audit, now = () => Date.now() }) {
   assertRecordStore(store);
   if (typeof revocationStore?.revokeSession !== 'function') {
     throw createError('AUTH_INVALID_REVOCATION_STORE', 'Sessions need a revocationStore with revokeSession()', { status: 500 });
+  }
+  if (!Number.isFinite(clockToleranceSeconds) || clockToleranceSeconds < 0) {
+    throw createError('AUTH_INVALID_CLOCK_TOLERANCE', 'clockToleranceSeconds must be a finite, non-negative number', { status: 400 });
   }
   const auditor = createAuditor(audit);
   const keyFor = (sessionId) => `session:${hashKey(sessionId)}`;
@@ -52,7 +57,7 @@ export function createSessionService({ store, revocationStore, audit, now = () =
       assertRefreshPayload(payload);
       const at = new Date(now()).toISOString();
       const value = { id: payload.sid, subject: payload.sub, createdAt: at, lastSeenAt: at, device };
-      if (!(await store.insert(keyFor(value.id), value, { group: groupFor(value.subject), order: now(), expiresAt: payload.exp * 1000 }))) {
+      if (!(await store.insert(keyFor(value.id), value, { group: groupFor(value.subject), order: now(), expiresAt: payload.exp * 1000 + clockToleranceSeconds * 1000 }))) {
         throw createError('AUTH_SESSION_EXISTS', 'This session is already tracked', { status: 409 });
       }
     },
@@ -61,7 +66,7 @@ export function createSessionService({ store, revocationStore, audit, now = () =
     async touch(payload) {
       assertRefreshPayload(payload);
       const updated = await updateRecord(store, keyFor(payload.sid), (record) => (record?.value.subject === payload.sub
-        ? { value: { ...record.value, lastSeenAt: new Date(now()).toISOString() }, group: record.group, order: record.order, expiresAt: Math.max(record.expiresAt, payload.exp * 1000) }
+        ? { value: { ...record.value, lastSeenAt: new Date(now()).toISOString() }, group: record.group, order: record.order, expiresAt: Math.max(record.expiresAt, payload.exp * 1000 + clockToleranceSeconds * 1000) }
         : undefined));
       return updated !== undefined;
     },

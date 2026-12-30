@@ -18,22 +18,22 @@ const ROLES = createRoleRegistry({ member: ['profile:read'] });
  * snapshot and return whether the update won. Do not use `upsert` as a fallback:
  * replacing an account could overwrite a concurrent password or profile update.
  *
- * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: import('../src/auth/stores.js').AccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, appUrl?: string, now?: () => number}} options
+ * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: import('../src/auth/stores.js').AccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, clockToleranceSeconds?: number, appUrl?: string, now?: () => number}} options
  *
  * Await `app.start()` before serving traffic. It refreshes shared revocations,
  * then starts revocation and notification polling. Call `app.stop()` during shutdown.
  * A browser must keep each passkey challenge in its session and pass it back as
  * `expectedChallenge` alongside the credential.
  */
-export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, store = new InMemoryRecordStore(), accountStore = new InMemoryAccountStore(), audit, passwordOptions, appUrl = 'https://app.example.com', now = () => Date.now() }) {
-  const tokenOptions = { keyring: jwtKeyring, issuer: 'platform-shared', audience: 'secure-accounts' };
-  const revocationStore = new SharedTokenRevocationStore({ store });
+export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, store = new InMemoryRecordStore(), accountStore = new InMemoryAccountStore(), audit, passwordOptions, clockToleranceSeconds = 0, appUrl = 'https://app.example.com', now = () => Date.now() }) {
+  const tokenOptions = { keyring: jwtKeyring, issuer: 'platform-shared', audience: 'secure-accounts', clockToleranceSeconds };
+  const revocationStore = new SharedTokenRevocationStore({ store, clockToleranceSeconds });
   const guard = createAuthGuard({ ...tokenOptions, revocationStore, roleRegistry: ROLES, audit });
   const oneTimeTokens = createOneTimeTokenService({ store, audit, ttlSeconds: { [MFA_CHALLENGE]: 300 }, now });
   const throttle = createSharedLoginThrottle({ store, now });
   const totp = createTotpService({ store, encryptionKey, issuer: 'Secure Accounts', audit, now });
   const passkeys = createPasskeyService({ store, rpId: new URL(appUrl).hostname, rpName: 'Secure Accounts', origins: [appUrl], audit, now });
-  const sessions = createSessionService({ store, revocationStore, audit });
+  const sessions = createSessionService({ store, revocationStore, audit, clockToleranceSeconds });
 
   const inbox = createInbox({ store, now });
   const preferences = createNotificationPreferences({ store });
@@ -56,6 +56,11 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
   const startSession = async (account, { methods, mfa, device }) => {
     const tokens = issueTokenPair({ subject: account.id, roles: account.roles, claims: createAuthenticationClaims({ methods, mfa }), ...tokenOptions });
     await sessions.track(readRefreshToken(tokens.refreshToken), { device });
+    const currentAccount = await accountStore.findById(account.id);
+    if (!currentAccount || currentAccount.passwordHash !== account.passwordHash) {
+      await sessions.revoke({ subject: account.id, sessionId: tokens.sessionId });
+      throw createError('AUTH_ACCOUNT_CHANGED', 'The account changed while sign-in was completing', { status: 409 });
+    }
     return tokens;
   };
 
@@ -137,18 +142,22 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
         throw createError('AUTH_EMAIL_NOT_VERIFIED', 'Confirm your email address first', { status: 403 });
       }
       if ((await totp.status({ subject: account.id })).enrolled) {
-        return { mfaChallenge: (await oneTimeTokens.issue({ purpose: MFA_CHALLENGE, subject: account.id })).token };
+        return { mfaChallenge: (await oneTimeTokens.issue({ purpose: MFA_CHALLENGE, subject: account.id, data: { passwordHash: account.passwordHash } })).token };
       }
       return startSession(account, { methods: ['pwd'], device });
     },
     // A wrong code keeps the challenge; the TOTP service limits the guesses.
     completeSignIn: async ({ mfaChallenge, code, recoveryCode, device }) => {
-      const { subject } = await oneTimeTokens.inspect({ purpose: MFA_CHALLENGE, token: mfaChallenge });
+      const { subject, data } = await oneTimeTokens.inspect({ purpose: MFA_CHALLENGE, token: mfaChallenge });
+      const account = await accountStore.findById(subject);
+      if (!account || account.passwordHash !== data?.passwordHash) {
+        throw createError('AUTH_ACCOUNT_CHANGED', 'The account changed while sign-in was pending', { status: 409 });
+      }
       const { method } = recoveryCode === undefined
         ? await totp.verify({ subject, code })
         : await totp.verifyRecoveryCode({ subject, code: recoveryCode });
       await oneTimeTokens.consume({ purpose: MFA_CHALLENGE, token: mfaChallenge });
-      return startSession(await accountStore.findById(subject), { methods: ['pwd', method], device });
+      return startSession(account, { methods: ['pwd', method], device });
     },
     signInWithPasskey: async ({ credential, expectedChallenge, device }) => {
       if (typeof expectedChallenge !== 'string' || expectedChallenge.length === 0) {
@@ -171,20 +180,24 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     requestPasswordReset: async (email) => {
       const account = await accountStore.findByEmail(email);
       if (account) {
-        const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id });
+        const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id, data: { passwordHash: account.passwordHash } });
         await sendSecurityEmail(account, 'Reset your password', `${appUrl}/reset#${token}`);
       }
     },
     resetPassword: async ({ token, password }) => {
-      const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
+      const { subject, data } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
       const account = await accountStore.findById(subject);
       if (!account) {
         throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
       }
+      if (account.passwordHash !== data?.passwordHash) {
+        throw createError('AUTH_PASSWORD_RESET_STALE', 'The password changed after this reset link was issued', { status: 409 });
+      }
       const passwordHash = await hashPassword(password, passwordOptions);
-      if (!(await accountStore.updatePasswordHash(subject, account.passwordHash, passwordHash))) {
+      if (!(await accountStore.updatePasswordHash(subject, data.passwordHash, passwordHash))) {
         throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The password changed while the reset was being processed', { status: 409 });
       }
+      await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject });
       await oneTimeTokens.revoke({ purpose: MFA_CHALLENGE, subject });
       await sessions.revokeAll({ subject });
     },

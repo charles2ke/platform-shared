@@ -189,7 +189,7 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
         return tokens.redeem({ purpose, token }, async () => {
           await indexMembership(data.organizationId, subject);
           return change(data.organizationId, admit);
-        });
+        }, { restoreOnError: (error) => ['RECORD_STORE_CONTENTION', 'ORGANIZATION_FULL', 'ORGANIZATION_ALREADY_MEMBER', 'ORGANIZATION_NOT_FOUND', 'AUTH_FORBIDDEN'].includes(error?.code) });
       }, { describe: ({ id }) => ({ target: id }) });
     },
 

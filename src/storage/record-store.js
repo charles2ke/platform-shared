@@ -10,6 +10,18 @@ import { decryptJSON, encryptJSON } from '../shared/crypto.js';
  * @typedef {import('../shared/record-store.js').RecordQuery} RecordQuery
  */
 
+function prefixUpperBound(prefix) {
+  const characters = Array.from(prefix);
+  for (let index = characters.length - 1; index >= 0; index -= 1) {
+    const codePoint = characters[index].codePointAt(0);
+    if (codePoint < 0x10ffff) {
+      characters[index] = String.fromCodePoint(codePoint + 1);
+      return characters.slice(0, index + 1).join('');
+    }
+  }
+  return undefined;
+}
+
 /**
  * `RecordStore` on one MongoDB collection, shared by every process of an app.
  * Values are encrypted at rest (AES-256-GCM) because they can hold PII and
@@ -93,17 +105,17 @@ export class MongoRecordStore extends RecordStore {
   /** @param {string} key @returns {Promise<StoredRecord|undefined>} */
   async get(key) {
     assertRecordKey(key);
-    return this.#toRecord(await this.#reads.execute(() => this.#collection.findOne({ key, ...this.#live() })));
+    return this.#toRecord(await this.#reads.execute((signal) => this.#collection.findOne({ key, ...this.#live() }, { signal })));
   }
 
   /** @param {string} key @param {any} value @param {RecordWriteOptions} [options] @returns {Promise<boolean>} */
   async insert(key, value, options = {}) {
     assertRecordKey(key);
     const document = { key, version: initialVersion(), ...this.#fields(key, value, options) };
-    return this.#writes.execute(async () => {
+    return this.#writes.execute(async (signal) => {
       try {
-        await this.#collection.deleteOne({ key, expiresAt: { $ne: null, $lte: new Date(this.#now()) } });
-        await this.#collection.insertOne(document);
+        await this.#collection.deleteOne({ key, expiresAt: { $ne: null, $lte: new Date(this.#now()) } }, { signal });
+        await this.#collection.insertOne(document, { signal });
         return true;
       } catch (error) {
         // A duplicate key is an answer, not an outage: keep it off the breaker.
@@ -118,9 +130,10 @@ export class MongoRecordStore extends RecordStore {
   /** @param {string} key @param {any} value @param {RecordWriteOptions & {version: number}} options @returns {Promise<boolean>} */
   async replace(key, value, { version, ...options }) {
     assertRecordKey(key);
-    const result = await this.#writes.execute(() => this.#collection.updateOne(
+    const result = await this.#writes.execute((signal) => this.#collection.updateOne(
       { key, version, ...this.#live() },
-      { $set: { ...this.#fields(key, value, options), version: version + 1 } }
+      { $set: { ...this.#fields(key, value, options), version: version + 1 } },
+      { signal }
     ));
     return result?.matchedCount === 1;
   }
@@ -128,7 +141,7 @@ export class MongoRecordStore extends RecordStore {
   /** @param {string} key @returns {Promise<StoredRecord|undefined>} */
   async take(key) {
     assertRecordKey(key);
-    const result = await this.#writes.execute(() => this.#collection.findOneAndDelete({ key, ...this.#live() }));
+    const result = await this.#writes.execute((signal) => this.#collection.findOneAndDelete({ key, ...this.#live() }, { signal }));
     // Drivers before v6 wrap the document in `{ value }`.
     return this.#toRecord(result && Object.hasOwn(result, 'value') ? result.value : result);
   }
@@ -136,18 +149,25 @@ export class MongoRecordStore extends RecordStore {
   /** @param {string} key @param {{version?: number}} [options] @returns {Promise<boolean>} */
   async delete(key, { version } = {}) {
     assertRecordKey(key);
-    const result = await this.#writes.execute(() => this.#collection.deleteOne({ key, ...(version === undefined ? {} : { version }), ...this.#live() }));
+    const result = await this.#writes.execute((signal) => this.#collection.deleteOne({ key, ...(version === undefined ? {} : { version }), ...this.#live() }, { signal }));
     return (result?.deletedCount ?? 0) > 0;
   }
 
   #selection({ group, prefix }) {
     assertRecordQuery({ group, prefix });
-    return group === undefined ? { key: { $gte: prefix, $lt: `${prefix}\uffff` } } : { group };
+    if (group !== undefined) {
+      return { group };
+    }
+    const upperBound = prefixUpperBound(prefix);
+    return upperBound === undefined ? { key: { $gte: prefix } } : { key: { $gte: prefix, $lt: upperBound } };
   }
 
   /** @param {RecordQuery} query @returns {Promise<StoredRecord[]>} */
   async list({ group, prefix, minOrder, maxOrder, limit = 100, after, descending = false }) {
     const conditions = [this.#selection({ group, prefix }), this.#live()];
+    if (limit === 0) {
+      return [];
+    }
     if (minOrder !== undefined) {
       conditions.push({ order: { $gte: minOrder } });
     }
@@ -159,8 +179,8 @@ export class MongoRecordStore extends RecordStore {
       conditions.push({ $or: [{ order: { [beyond]: after.order } }, { order: after.order, key: { [beyond]: after.key } }] });
     }
     const direction = descending ? -1 : 1;
-    const documents = await this.#reads.execute(() => this.#collection
-      .find({ $and: conditions })
+    const documents = await this.#reads.execute((signal) => this.#collection
+      .find({ $and: conditions }, { signal })
       .sort({ order: direction, key: direction })
       .limit(Math.min(limit, 1_000))
       .toArray());
@@ -170,7 +190,7 @@ export class MongoRecordStore extends RecordStore {
   /** @param {{group?: string, prefix?: string}} query @returns {Promise<number>} */
   async count(query) {
     const selection = this.#selection(query);
-    return this.#reads.execute(() => this.#collection.countDocuments({ $and: [selection, this.#live()] }));
+    return this.#reads.execute((signal) => this.#collection.countDocuments({ $and: [selection, this.#live()] }, { signal }));
   }
 
   stats() {

@@ -83,7 +83,7 @@ export class NotificationService {
    * Runs `operation` once per idempotency key. Without a key it simply runs.
    * Keys are separate per principal, so callers cannot read each other's results.
    */
-  async #once(action, notification, { idempotencyKey, principal }, operation) {
+  async #once(action, notification, { idempotencyKey, idempotencyScope, principal }, operation) {
     if (idempotencyKey === undefined) {
       return operation(notification);
     }
@@ -92,7 +92,9 @@ export class NotificationService {
     }
     const { result, replayed } = await this.idempotency.run({
       key: idempotencyKey,
-      scope: `principal:${principal?.id ?? ''}`,
+      scope: typeof idempotencyScope === 'object' && idempotencyScope?.shared === true
+        ? idempotencyScope.scope
+        : `principal:${principal?.id ?? ''}:${typeof idempotencyScope === 'string' ? idempotencyScope : 'default'}`,
       request: { action, notification }
     }, async (id) => {
       const { notification: _notification, deliveries, ...rest } = await operation({ ...notification, idempotencyKey: id });
@@ -132,7 +134,7 @@ export class NotificationService {
    */
   /**
    * @param {ServiceNotificationMessage} notification
-   * @param {{now?: DateInput, principal?: import('../auth/rbac.js').Principal, idempotencyKey?: string}} [options]
+   * @param {{now?: DateInput, principal?: import('../auth/rbac.js').Principal, idempotencyKey?: string, idempotencyScope?: string|{shared: true, scope: string}}} [options]
    * @returns {Promise<DeliveryResult>}
    */
   async send(notification, options = {}) {
@@ -219,7 +221,7 @@ export class NotificationService {
   /**
    * @param {ServiceNotificationMessage} notification
    * @param {DateInput} when
-   * @param {{principal?: import('../auth/rbac.js').Principal, idempotencyKey?: string}} [options]
+   * @param {{principal?: import('../auth/rbac.js').Principal, idempotencyKey?: string, idempotencyScope?: string|{shared: true, scope: string}}} [options]
    * @returns {Promise<DeliveryResult>}
    */
   async schedule(notification, when, options = {}) {
@@ -330,6 +332,7 @@ export class NotificationService {
     for (const entry of dueEntries) {
       let delivery;
       let deadLetterFailure = false;
+      let retainedEntry = entry;
       try {
         const preferences = await this.#preferencesFor(entry.notification);
         delivery = await this.#deliver(entry.notification, undefined, preferences);
@@ -340,7 +343,13 @@ export class NotificationService {
           : delivery.status === DELIVERY_STATUS.FAILED && permanentlyFailed.length === 0;
         const givenUp = permanentlyFailed.length > 0 && delivery.status !== DELIVERY_STATUS.SENT;
         if (givenUp) {
+          retainedEntry = failedChannels.length > 0
+            ? { ...entry, notification: retryNotification(entry.notification, failedChannels) }
+            : entry;
           await this.#deadLetter({ ...entry, notification: retryNotification(entry.notification, permanentlyFailed) }, 'permanent-failure', permanentlyFailed);
+        }
+        if (needsRetry) {
+          retainedEntry = { ...entry, notification: retryNotification(entry.notification, failedChannels) };
         }
         const retry = needsRetry
           ? await this.#queueRetry(entry, retryEntries, nowDate, failedChannels)
@@ -394,9 +403,25 @@ export class NotificationService {
           });
         }
       }
-      if (deadLetterFailure && !this.scheduler) {
-        retryEntries.push(entry);
-      } else if (!deadLetterFailure) {
+      if (deadLetterFailure) {
+        if (!this.scheduler) {
+          retryEntries.push(retainedEntry);
+        } else if (entry.leaseId === undefined && typeof this.scheduler.requeue === 'function') {
+          try {
+            await this.scheduler.requeue(
+              retainedEntry.notification,
+              new Date(retainedEntry.scheduledAt ?? entry.scheduledAt ?? entry.scheduledFor),
+              retainedEntry.attempts ?? entry.attempts ?? 0,
+              entry.leaseId
+            );
+          } catch (requeueError) {
+            this.logger.warn('Scheduled notification could not be requeued after a dead-letter handoff failed', {
+              notificationId: entry.notification?.id,
+              error: normalizeError(requeueError)
+            });
+          }
+        }
+      } else {
         await this.#acknowledge(entry);
       }
       this.auditor.record({
@@ -589,6 +614,9 @@ function describeDelivery({ status, deliveries = [], suppressedChannels, replaye
  * delivered channels are not sent twice.
  */
 function retryNotification(notification, failedChannels) {
+  if (notification.strategy === DELIVERY_STRATEGY.FALLBACK) {
+    return notification;
+  }
   const channels = normalizeChannels(notification);
   if (failedChannels.length === 0 || failedChannels.length === channels.length) {
     return notification;

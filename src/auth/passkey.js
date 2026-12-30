@@ -81,8 +81,9 @@ function importKey(jwk) {
  */
 export function createPasskeyService({ store, rpId, rpName, origins, userVerification = 'required', challengeTtlSeconds = 300, audit, now = () => Date.now() }) {
   assertRecordStore(store);
-  if (!rpId || !rpName || !Array.isArray(origins) || origins.length === 0 || !['required', 'preferred'].includes(userVerification)) {
-    throw createError('AUTH_INVALID_PASSKEY_CONFIG', 'Passkeys need rpId, rpName, origins and a userVerification of required or preferred', { status: 500 });
+  if (!rpId || !rpName || !Array.isArray(origins) || origins.length === 0 || !['required', 'preferred'].includes(userVerification)
+    || !Number.isInteger(challengeTtlSeconds) || challengeTtlSeconds < 1) {
+    throw createError('AUTH_INVALID_PASSKEY_CONFIG', 'Passkeys need rpId, rpName, valid origins, a userVerification of required or preferred and a positive challenge TTL', { status: 500 });
   }
   for (const origin of origins) {
     const url = URL.canParse(origin) ? new URL(origin) : undefined;
@@ -292,7 +293,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
           subject: passkey.subject,
           passkey: summarize(updated),
           userVerified: flags.userVerified,
-          methods: [flags.backupEligible ? 'swk' : 'hwk'],
+          methods: ['passkey'],
           mfa: flags.userVerified
         };
       }, { describe: ({ subject }) => ({ actor: subject, target: subject }) });
@@ -306,7 +307,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
     /** Removes one of the subject's own passkeys. @param {{subject: string, id: string}} input @returns {Promise<boolean>} */
     async remove({ subject, id }) {
       const record = await store.get(credentialKey(id));
-      const removed = record?.value.subject === subject && await store.delete(credentialKey(id));
+      const removed = record?.value.subject === subject && await store.delete(record.key, { version: record.version });
       auditor.record({ action: 'auth.passkey.remove', actor: subject, target: subject, details: { removed } });
       return removed;
     }

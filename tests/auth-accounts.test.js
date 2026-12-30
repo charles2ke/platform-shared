@@ -147,6 +147,19 @@ test('OIDC refuses unsafe configuration and redirects', async () => {
   await assert.rejects(oidcSetup({}, { metadata: { authorization_response_iss_parameter_supported: true } }).signIn(), { code: 'AUTH_OIDC_REJECTED' });
   assert.throws(() => oidcSetup({ issuer: 'http://idp.example.com' }), { code: 'INVALID_URL' });
   assert.throws(() => oidcSetup({ scopes: ['email'] }), { code: 'AUTH_INVALID_OIDC_CONFIG' });
+  for (const options of [
+    { stateTtlSeconds: 0 },
+    { stateTtlSeconds: 1.5 },
+    { clockToleranceSeconds: -1 },
+    { clockToleranceSeconds: Number.NaN },
+    { timeoutMs: 0 },
+    { clientSecret: '' },
+    { scopes: 'openid' },
+    { scopes: ['openid', ''] },
+    { scopes: ['openid', 'email profile'] }
+  ]) {
+    assert.throws(() => oidcSetup(options), { code: 'AUTH_INVALID_OIDC_CONFIG' });
+  }
 });
 
 test('identities map to one profile and are never matched by email', async () => {
@@ -205,6 +218,26 @@ test('sessions are listed per user and revoked one at a time', async () => {
   assert.deepEqual(audit.events.map(({ action, outcome }) => [action, outcome]), [['auth.session.revoke', 'failure'], ['auth.session.revoke', 'success'], ['auth.session.revoke-all', 'success']]);
 });
 
+test('session records remain available through verifier clock tolerance', async () => {
+  let time = 1_700_000_000_000;
+  const store = new InMemoryRecordStore({ now: () => time });
+  const sessions = createSessionService({
+    store,
+    revocationStore: new InMemoryTokenRevocationStore(),
+    clockToleranceSeconds: 15,
+    now: () => time
+  });
+  const pair = issueTokenPair({ subject: 'u1', secret, now: new Date(time), refreshTokenTtlSeconds: 1 });
+  await sessions.track(verifyToken(pair.refreshToken, { secret, now: new Date(time), expectedUse: 'refresh' }));
+  time += 1_000;
+  assert.equal((await sessions.list('u1')).length, 1);
+  time += 15_000;
+  assert.equal((await sessions.list('u1')).length, 0);
+  for (const clockToleranceSeconds of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => createSessionService({ store, revocationStore: new InMemoryTokenRevocationStore(), clockToleranceSeconds }), { code: 'AUTH_INVALID_CLOCK_TOLERANCE' });
+  }
+});
+
 test('shared revocation reaches other instances and survives store failures', async () => {
   const store = new InMemoryRecordStore();
   const [a, b] = [new SharedTokenRevocationStore({ store }), new SharedTokenRevocationStore({ store })];
@@ -235,6 +268,18 @@ test('shared revocation reaches other instances and survives store failures', as
   b.start();
   b.stop();
   assert.ok(b.lastRefreshedAt > 0);
+});
+
+test('shared revocation refresh reconciles records across every cursor page', async () => {
+  const store = new InMemoryRecordStore();
+  const remote = new SharedTokenRevocationStore({ store });
+  const count = 1_105;
+  for (let index = 0; index < count; index += 1) {
+    await store.insert(`revocation:token:${index}`, { type: 'token', id: `token-${index}` }, { group: 'revocation', order: index });
+  }
+  await remote.refresh();
+  assert.equal(remote.isRevoked({ jti: 'token-0' }), true);
+  assert.equal(remote.isRevoked({ jti: `token-${count - 1}` }), true);
 });
 
 test('shared revocation keeps token claims through verifier clock tolerance', async () => {
@@ -414,6 +459,22 @@ test('a revoked or half-completed redemption does not give the token back', asyn
   await assert.rejects(tokens.inspect({ purpose, token: failed.token }), invalid);
 });
 
+test('one-time token redemption restores only explicitly safe failures', async () => {
+  const { tokens } = organizationSetup();
+  const purpose = ONE_TIME_TOKEN_PURPOSE.INVITATION;
+  const ambiguous = await tokens.issue({ purpose, subject: 'ambiguous' });
+  await assert.rejects(tokens.redeem({ purpose, token: ambiguous.token }, async () => {
+    throw createError('PARTIAL_WORK', 'work may have completed');
+  }), { code: 'PARTIAL_WORK' });
+  await assert.rejects(tokens.inspect({ purpose, token: ambiguous.token }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+
+  const safe = await tokens.issue({ purpose, subject: 'safe' });
+  await assert.rejects(tokens.redeem({ purpose, token: safe.token }, async () => {
+    throw createError('RECORD_STORE_CONTENTION', 'no write won');
+  }, { restoreOnError: (error) => error.code === 'RECORD_STORE_CONTENTION' }), { code: 'RECORD_STORE_CONTENTION' });
+  assert.equal((await tokens.inspect({ purpose, token: safe.token })).subject, 'safe');
+});
+
 test('organisation members cannot grant or touch more than they hold', async () => {
   const { organizations, join } = organizationSetup();
   const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'olga' });
@@ -433,6 +494,31 @@ test('organisation members cannot grant or touch more than they hold', async () 
   const pending = await organizations.invite({ organizationId, actor: 'adam', email: 'late@example.com', role: 'viewer' });
   await organizations.removeMember({ organizationId, actor: 'olga', subject: 'adam' });
   await assert.rejects(organizations.acceptInvitation({ token: pending.token, subject: 'late', verifiedEmail: 'late@example.com' }), { code: 'ORGANIZATION_NOT_FOUND' }, 'a removed inviter cannot let people in');
+});
+
+test('organisation members can delegate only role permissions they hold', async () => {
+  const store = new InMemoryRecordStore();
+  const tokens = createOneTimeTokenService({ store });
+  const organizations = createOrganizationService({
+    store,
+    tokens,
+    roles: {
+      owner: ['*'],
+      manager: ['organization:members', 'report:read'],
+      reader: ['report:read'],
+      writer: ['report:write']
+    }
+  });
+  const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'owner' });
+  const invite = async (actor, subject, role) => {
+    const { token } = await organizations.invite({ organizationId, actor, email: `${subject}@example.com`, role });
+    return organizations.acceptInvitation({ token, subject, verifiedEmail: `${subject}@example.com` });
+  };
+  await invite('owner', 'manager', 'manager');
+  await assert.rejects(invite('manager', 'writer', 'writer'), { code: 'AUTH_FORBIDDEN' });
+  await invite('manager', 'reader', 'reader');
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'reader', role: 'writer' }), { code: 'AUTH_FORBIDDEN' });
+  assert.equal((await organizations.setRole({ organizationId, actor: 'owner', subject: 'reader', role: 'writer' })).members.find(({ subject }) => subject === 'reader').role, 'writer');
 });
 
 test('organisation deletion rechecks authorization after a concurrent role change', async () => {

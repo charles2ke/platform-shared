@@ -176,7 +176,9 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 
   async #pull() {
     const startedAt = this.#now();
-    for await (const { value } of iterateRecords(this.#store, { group: GROUP, minOrder: this.#refreshedAt - this.#overlapMs, limit: 1_000 })) {
+    // Reconcile the full retained set: an entry inserted behind a paging
+    // cursor while a pull is in progress must still be found on a later pull.
+    for await (const { value } of iterateRecords(this.#store, { group: GROUP, limit: 1_000 })) {
       if (value.type === 'token') {
         super.revokeToken({ jti: value.id, exp: value.exp });
       } else if (value.type === 'session') {

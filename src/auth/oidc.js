@@ -50,8 +50,15 @@ export function createOidcClient({ issuer, clientId, clientSecret, redirectUri, 
   assertRecordStore(store);
   assertSecureUrl(issuer, 'OIDC issuer');
   assertSecureUrl(redirectUri, 'OIDC redirectUri');
-  if (!clientId || !scopes.includes('openid')) {
-    throw createError('AUTH_INVALID_OIDC_CONFIG', 'OIDC needs a clientId and the openid scope', { status: 500 });
+  if (typeof clientId !== 'string' || clientId.trim().length === 0
+    || (clientSecret !== undefined && (typeof clientSecret !== 'string' || clientSecret.length === 0))
+    || !Array.isArray(scopes) || scopes.length === 0
+    || !scopes.every((scope) => typeof scope === 'string' && scope.length > 0 && !/\s/.test(scope))
+    || !scopes.includes('openid')
+    || !Number.isInteger(stateTtlSeconds) || stateTtlSeconds < 1
+    || !Number.isFinite(clockToleranceSeconds) || clockToleranceSeconds < 0
+    || (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))) {
+    throw createError('AUTH_INVALID_OIDC_CONFIG', 'OIDC needs a clientId, valid scopes including openid, positive state TTL and non-negative clock tolerance', { status: 500 });
   }
   const auditor = createAuditor(audit);
   const stateKey = (state) => `oidc:${hashKey(issuer, clientId, state)}`;

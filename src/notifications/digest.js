@@ -130,7 +130,13 @@ export function createNotificationDigest({ store, service, windowSeconds = 3_600
   };
 
   async function scheduleOnce(notification, at, digestId, principal) {
-    await service.schedule(notification, at, { principal, ...(service.idempotency ? { idempotencyKey: digestId } : {}) });
+    await service.schedule(notification, at, {
+      principal,
+      ...(service.idempotency ? {
+        idempotencyKey: digestId,
+        idempotencyScope: { shared: true, scope: `digest:${digestId}` }
+      } : {})
+    });
   }
 }
 

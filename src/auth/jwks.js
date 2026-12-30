@@ -118,7 +118,13 @@ export function createRemoteJwks({ url, fetchImpl, cacheSeconds = 600, cooldownS
         return refresh();
       }
       const known = header?.kid === undefined || keyring.keyIds.includes(header.kid);
-      return known || now() - attemptedAt < cooldownSeconds * 1000 ? keyring : refresh();
+      if (known) {
+        return keyring;
+      }
+      if (pending !== undefined) {
+        return pending;
+      }
+      return now() - attemptedAt < cooldownSeconds * 1000 ? keyring : refresh();
     }
   };
 }

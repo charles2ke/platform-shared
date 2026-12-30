@@ -53,6 +53,25 @@ test('idempotent send delivers once and replays the first result', async () => {
   await assert.rejects(setup().service.send(message, { idempotencyKey: 'k' }), { code: 'NOTIFICATION_IDEMPOTENCY_NOT_CONFIGURED' });
 });
 
+test('idempotency can use an explicit stable scope across principals', async () => {
+  const { service, adapters } = setup(({ store, now }) => ({
+    idempotency: createNotificationIdempotency({ store, now })
+  }));
+  const first = await service.send(message, {
+    idempotencyKey: 'digest-stable',
+    idempotencyScope: { shared: true, scope: 'digest:recipient-u1' },
+    principal: { id: 'worker-a', roles: [], permissions: [] }
+  });
+  const replayed = await service.send(message, {
+    idempotencyKey: 'digest-stable',
+    idempotencyScope: { shared: true, scope: 'digest:recipient-u1' },
+    principal: { id: 'worker-b', roles: [], permissions: [] }
+  });
+  assert.equal(first.replayed, undefined);
+  assert.equal(replayed.replayed, true);
+  assert.equal(adapters.email.deliveries.length, 1);
+});
+
 test('parallel sends with one key deliver once; failures free the key', async () => {
   const { service, adapters, clock } = setup(({ store, now }) => ({ idempotency: createNotificationIdempotency({ store, now }) }));
   const results = await Promise.allSettled([1, 2, 3].map(() => service.send(message, { idempotencyKey: 'k' })));
