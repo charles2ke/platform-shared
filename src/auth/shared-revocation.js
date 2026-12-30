@@ -97,15 +97,40 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     return `revocation:token:${hashKey(tokenId)}`;
   }
 
+  #tokenExpiresAt(exp) {
+    return typeof exp === 'number' ? Math.max(exp * 1000 + this.#overlapMs, this.#now() + this.#overlapMs) : undefined;
+  }
+
   #insertToken(payload, group = GROUP) {
-    const expiresAt = typeof payload.exp === 'number' ? Math.max(payload.exp * 1000 + this.#overlapMs, this.#now() + this.#overlapMs) : undefined;
-    return this.#store.insert(this.#tokenKey(payload.jti), { type: 'token', id: payload.jti, exp: payload.exp }, { ...this.#options(expiresAt), group });
+    return this.#store.insert(this.#tokenKey(payload.jti), { type: 'token', id: payload.jti, exp: payload.exp }, { ...this.#options(this.#tokenExpiresAt(payload.exp)), group });
+  }
+
+  async #writeTokenRevocation(payload) {
+    const tokenId = payload.jti;
+    const key = this.#tokenKey(tokenId);
+    await updateRecord(this.#store, key, (record) => {
+      if (!record) {
+        return {
+          value: { type: 'token', id: tokenId, exp: payload.exp },
+          ...this.#options(this.#tokenExpiresAt(payload.exp))
+        };
+      }
+      if (record.group === CLAIM_GROUP && record.value?.type === 'token' && record.value.id === tokenId) {
+        return {
+          value: record.value,
+          group: GROUP,
+          order: record.order,
+          expiresAt: record.expiresAt
+        };
+      }
+      return undefined;
+    });
   }
 
   /** @param {any} payload */
   revokeToken(payload) {
     const tokenId = super.revokeToken(payload);
-    this.#save(this.#tokenKey(tokenId), () => this.#insertToken(payload));
+    this.#save(this.#tokenKey(tokenId), () => this.#writeTokenRevocation(payload));
     return tokenId;
   }
 
@@ -271,7 +296,8 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 /**
  * `rotateTokenPair()` for apps with several instances: a refresh token can be
  * used once across all of them, and presenting it twice triggers the same
- * reuse handling. Resolves only after every revocation is stored.
+ * reuse handling. A successful rotation resolves after its claim is stored;
+ * reuse handling resolves only after its revocations are stored.
  *
  * @param {string} refreshToken
  * @param {Parameters<typeof rotateTokenPair>[1] & {revocationStore: SharedTokenRevocationStore}} options
@@ -302,11 +328,10 @@ export async function rotateSharedTokenPair(refreshToken, options) {
         revokeSubject: (subject, subjectOptions) => revocationStore.revokeSubject(subject, subjectOptions)
       }
     });
-    await revocationStore.flush();
     return pair;
   } catch (error) {
     if (error?.code === 'AUTH_REFRESH_TOKEN_REUSED') {
-      await revocationStore.flush().catch(() => undefined);
+      await revocationStore.flush();
     }
     throw error;
   }

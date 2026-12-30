@@ -196,8 +196,19 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     // Keeping the session id leaves one entry per device in the session list.
     refresh: async (refreshToken) => {
       const { sid: sessionId } = readRefreshToken(refreshToken);
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw createError('AUTH_INVALID_TOKEN', 'Refresh token must have a session id', { status: 401 });
+      }
       const tokens = await rotateSharedTokenPair(refreshToken, { ...tokenOptions, revocationStore, sessionId });
-      await sessions.touch(readRefreshToken(tokens.refreshToken), { accessPayload: readAccessToken(tokens.accessToken) });
+      try {
+        if (!(await sessions.touch(readRefreshToken(tokens.refreshToken), { accessPayload: readAccessToken(tokens.accessToken) }))) {
+          throw createError('AUTH_SESSION_NOT_FOUND', 'Session was not found', { status: 401 });
+        }
+      } catch (error) {
+        revocationStore.revokeSession(sessionId);
+        await revocationStore.flush();
+        throw error;
+      }
       return tokens;
     },
 

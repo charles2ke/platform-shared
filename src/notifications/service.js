@@ -340,6 +340,9 @@ export class NotificationService {
         const permanentlyFailed = this.skipPermanentFailures ? permanentlyFailedChannelsOf(delivery) : [];
         const allFailedChannels = failedChannelsOf(delivery);
         const failedChannels = allFailedChannels.filter((channel) => !permanentlyFailed.includes(channel));
+        if (allFailedChannels.length > 0) {
+          retainedEntry = { ...entry, notification: retryNotification(entry.notification, allFailedChannels) };
+        }
         const isFallback = entry.notification.strategy === DELIVERY_STRATEGY.FALLBACK;
         let needsRetry;
         let givenUp;
@@ -360,9 +363,6 @@ export class NotificationService {
           givenUp = permanentlyFailed.length > 0 && delivery.status !== DELIVERY_STATUS.SENT;
         }
         if (givenUp) {
-          retainedEntry = !isFallback && failedChannels.length > 0
-            ? { ...entry, notification: retryNotification(entry.notification, failedChannels) }
-            : entry;
           await this.#deadLetter(
             isFallback ? entry : { ...entry, notification: retryNotification(entry.notification, permanentlyFailed) },
             'permanent-failure',

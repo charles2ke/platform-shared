@@ -46,8 +46,11 @@ test('rotation respects subject cutoff and cached local revocations', async () =
   local.revokeSession(next.sessionId);
   await assert.rejects(rotateSharedTokenPair(next.refreshToken, {
     secret, revocationStore: local, revokeSubjectOnReuse: false
-  }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
+  }), /offline/);
   store.insert = insert;
+  await assert.rejects(rotateSharedTokenPair(next.refreshToken, {
+    secret, revocationStore: local, revokeSubjectOnReuse: false
+  }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
   await local.flush();
 });
 

@@ -447,7 +447,7 @@ const scheduler = new RecordNotificationScheduler({ store });
 
 On upgrade, configure every instance consistently and reissue still-needed session and subject revocations before their old records expire; existing records are not automatically extended. Already expired markers cannot be recovered, so invalidate affected tokens or require reauthentication. Keep token issuance and verification bounded by these settings and account for the documented cross-instance logout/rotation race.
 
-Rotation claims are stored separately from explicit revocations and are read by token ID, alongside the session and subject revocations, during rotation. Background polling reconciles only explicit revocations, not the retained history of rotations. A successful claim is already durable and is cached locally without a second write. Existing claims in the old revocation group remain readable and are still polled until they expire; upgraded instances should all use `rotateSharedTokenPair()` for reuse protection.
+Rotation claims are stored separately from explicit revocations and are read by token ID during rotation. Background polling reconciles explicit revocations, not the retained history of rotations. Explicitly revoking an already-claimed token promotes its existing marker into the polling group with a versioned write, preserving its identity and retention. A successful rotation resolves after its claim is durable and does not wait for unrelated queued revocations. If reuse is detected, storage failures while persisting its revocations propagate to the caller. Existing claims in the old revocation group remain readable and are still polled until they expire; upgraded instances should all use `rotateSharedTokenPair()` for reuse protection.
 
 ### Let other services verify tokens without the secret
 
@@ -650,6 +650,9 @@ comparing both the exact email and old hash before changing only the hash. Both
 operations must be atomic, return whether they matched, and must not replace the
 account. Existing custom stores must add these methods before using the example.
 Links issued before email binding was added must be requested again.
+Refresh requires an existing tracked session; if updating it fails, the example
+rejects the refresh and attempts to durably revoke the session. A store failure
+may delay that revocation until the queued write can be retried.
 
 ## Migration/adoption checklist
 
