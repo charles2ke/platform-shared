@@ -481,7 +481,9 @@ test('fallback does not dead-letter permanently failed alternatives that can be 
   const first = await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') });
   assert.equal(first.retried, 1);
   assert.equal(first.deadLettered, 0);
+  assert.deepEqual(first.results[0].retryChannels, [CHANNELS.PUSH]);
   assert.equal(await deadLetterStore.size(), 0);
+  assert.deepEqual((await service.listScheduled())[0].notification.channels, [CHANNELS.PUSH]);
 
   push.fail = false;
   const second = await service.dispatchScheduled({ now: new Date('2026-01-01T01:00:00Z') });
@@ -489,7 +491,44 @@ test('fallback does not dead-letter permanently failed alternatives that can be 
   assert.equal(second.deadLettered, 0);
   assert.equal(await deadLetterStore.size(), 0);
   assert.equal(push.deliveries.length, 1);
-  assert.equal(emailAttempts, 2);
+  assert.equal(emailAttempts, 1);
+});
+
+test('fallback permanent alternatives are skipped while one chain dead-letter is retained on exhaustion', async () => {
+  let emailAttempts = 0;
+  const email = {
+    send: async () => {
+      emailAttempts++;
+      throw createError('EMAIL_PERMANENT', 'email rejected', { details: { retryable: false } });
+    }
+  };
+  const push = new MockChannelAdapter({ channel: CHANNELS.PUSH, fail: true });
+  const deadLetterStore = new InMemoryDeadLetterQueue();
+  const service = new NotificationService({
+    adapters: { email, push },
+    deadLetterStore,
+    skipPermanentFailures: true,
+    maxScheduleAttempts: 2,
+    retryDelayMs: 0
+  });
+  await service.schedule({
+    id: 'fallback-permanent-exhausted-with-retryable',
+    channels: [CHANNELS.EMAIL, CHANNELS.PUSH],
+    strategy: 'fallback',
+    body: 'hi'
+  }, new Date(0));
+
+  const first = await service.dispatchScheduled({ now: new Date(0) });
+  assert.equal(first.retried, 1);
+  assert.deepEqual((await service.listScheduled())[0].notification.channels, [CHANNELS.PUSH]);
+  const second = await service.dispatchScheduled({ now: new Date(1) });
+  assert.equal(second.deadLettered, 1);
+  const records = await deadLetterStore.list();
+  assert.equal(records.length, 1);
+  assert.equal(records[0].notification.id, 'fallback-permanent-exhausted-with-retryable');
+  assert.deepEqual(records[0].notification.channels, [CHANNELS.PUSH]);
+  assert.deepEqual(records[0].channels, [CHANNELS.PUSH]);
+  assert.equal(emailAttempts, 1);
 });
 
 test('fallback permanent exhaustion creates one chain dead-letter', async () => {

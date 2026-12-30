@@ -260,7 +260,8 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
         const data = decodeField(credential.response.authenticatorData, 'authenticatorData');
         const signature = decodeField(credential.response.signature, 'signature');
         const flags = parseAuthenticatorData(data);
-        const passkey = /** @type {Passkey|undefined} */ ((await store.get(credentialKey(credential.id)))?.value);
+        const passkeyRecord = await store.get(credentialKey(credential.id));
+        const passkey = /** @type {Passkey|undefined} */ (passkeyRecord?.value);
         const rejected = () => invalid('Passkey was not accepted', 401);
         if (!passkey || (challenge.subject !== undefined && challenge.subject !== passkey.subject)) {
           throw rejected();
@@ -275,7 +276,7 @@ export function createPasskeyService({ store, rpId, rpName, origins, userVerific
         }
 
         const updated = await updateRecord(store, credentialKey(passkey.id), (record) => {
-          if (!record) {
+          if (!record || record.version !== passkeyRecord.version) {
             throw rejected();
           }
           const { signCount } = record.value;

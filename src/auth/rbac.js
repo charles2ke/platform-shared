@@ -140,7 +140,11 @@ export function createRoleRegistry(definitions = {}) {
   for (const [role, definition] of Object.entries(definitions)) {
     const permissions = Array.isArray(definition) ? definition : definition?.permissions ?? [];
     const inherits = Array.isArray(definition) ? [] : definition?.inherits ?? [];
-    if (normalizeRequirements(permissions) === undefined || normalizeRequirements(inherits) === undefined) {
+    const inheritedRoles = normalizeRequirements(inherits);
+    if (role.startsWith('org:')
+      || normalizeRequirements(permissions) === undefined
+      || inheritedRoles === undefined
+      || inheritedRoles.some((inheritedRole) => inheritedRole.startsWith('org:'))) {
       throw createError('AUTH_INVALID_ROLE_REGISTRY', `Role "${role}" must define permissions and inherits as string arrays`, { status: 500 });
     }
     normalized.set(role, { permissions, inherits });
@@ -229,12 +233,15 @@ export function resolvePrincipal(principal, roleRegistry) {
     throw createError('AUTH_INVALID_ROLE_REGISTRY', 'roleRegistry must implement permissionsFor()', { status: 500 });
   }
 
-  const roles = principal?.roles ?? [];
-  const rolePermissions = roleRegistry.permissionsFor(roles);
-  const effectiveRoles = typeof roleRegistry.rolesFor === 'function' ? roleRegistry.rolesFor(roles) : roles;
+  const rawRoles = principal?.roles ?? [];
+  const roles = typeof rawRoles === 'string' ? [rawRoles] : Array.isArray(rawRoles) ? rawRoles : [];
+  const organizationRoles = roles.filter((role) => typeof role === 'string' && role.startsWith('org:'));
+  const globalRoles = roles.filter((role) => typeof role !== 'string' || !role.startsWith('org:'));
+  const rolePermissions = roleRegistry.permissionsFor(globalRoles);
+  const effectiveRoles = typeof roleRegistry.rolesFor === 'function' ? roleRegistry.rolesFor(globalRoles) : globalRoles;
   return {
     ...principal,
-    effectiveRoles: [...new Set(effectiveRoles)],
+    effectiveRoles: [...new Set([...effectiveRoles, ...organizationRoles])],
     permissions: [...new Set([...(principal?.permissions ?? []), ...rolePermissions])]
   };
 }

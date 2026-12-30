@@ -72,6 +72,26 @@ test('idempotency can use an explicit stable scope across principals', async () 
   assert.equal(adapters.email.deliveries.length, 1);
 });
 
+test('idempotency scopes keep principal and shared namespaces unambiguous', async () => {
+  const { service, adapters } = setup(({ store, now }) => ({
+    idempotency: createNotificationIdempotency({ store, now })
+  }));
+  const send = (options) => service.send(message, { idempotencyKey: 'same-key', ...options });
+  const results = await Promise.all([
+    send({ idempotencyScope: 'c', principal: { id: 'a:b' } }),
+    send({ idempotencyScope: 'b:c', principal: { id: 'a' } }),
+    send({ principal: { id: 'u1' } }),
+    send({ idempotencyScope: { shared: true, scope: 'principal:u1:default' } }),
+    send({ principal: { id: 'u2' } }),
+    send({ idempotencyScope: 'default', principal: { id: 'u2' } })
+  ]);
+  assert.deepEqual(results.map(({ replayed }) => replayed), Array(6).fill(undefined));
+  assert.equal(adapters.email.deliveries.length, 6);
+
+  await assert.rejects(send({ idempotencyScope: { shared: true, scope: '' } }), { code: 'NOTIFICATION_INVALID_IDEMPOTENCY_SCOPE' });
+  await assert.rejects(send({ idempotencyScope: { shared: false, scope: 'x' } }), { code: 'NOTIFICATION_INVALID_IDEMPOTENCY_SCOPE' });
+});
+
 test('parallel sends with one key deliver once; failures free the key', async () => {
   const { service, adapters, clock } = setup(({ store, now }) => ({ idempotency: createNotificationIdempotency({ store, now }) }));
   const results = await Promise.allSettled([1, 2, 3].map(() => service.send(message, { idempotencyKey: 'k' })));
@@ -188,6 +208,28 @@ test('inbox stores items per user with unread count and paging', async () => {
   assert.equal((await service.send({ channel: 'inbox', body: 'x' })).status, 'failed');
   clock.time += 90 * 86_400_000;
   assert.deepEqual((await inbox.list('u1')).items, []);
+});
+
+test('inbox pages query only the requested window from each read state', async () => {
+  const { store, now } = setup();
+  const inbox = createInbox({ store, now });
+  const queries = [];
+  const listRecords = store.list.bind(store);
+  store.list = async (query) => {
+    queries.push(query);
+    return listRecords({ ...query, limit: 1 });
+  };
+  for (let index = 0; index < 12; index += 1) {
+    await inbox.add('u1', { id: `item-${index}`, body: 'body' });
+  }
+  await inbox.markRead('u1', 'item-0');
+  queries.length = 0;
+
+  const page = await inbox.list('u1', { limit: 2 });
+  assert.equal(page.items.length, 2);
+  assert.ok(page.nextCursor);
+  assert.equal(queries.length, 5, 'read one extra empty page to establish the smaller group is exhausted');
+  assert.ok(queries.every(({ limit }) => limit === 3));
 });
 
 test('digest combines a window, then follows quiet hours, preferences and policy', async () => {

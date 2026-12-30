@@ -32,9 +32,18 @@ export function createSessionService({ store, revocationStore, clockToleranceSec
   const groupFor = (subject) => `session:${hashKey(subject)}`;
 
   function assertRefreshPayload(payload) {
-    if (typeof payload?.sid !== 'string' || typeof payload.sub !== 'string' || typeof payload.exp !== 'number' || payload.token_use !== 'refresh') {
+    if (typeof payload?.sid !== 'string' || typeof payload.sub !== 'string' || !Number.isFinite(payload.exp) || payload.token_use !== 'refresh') {
       throw createError('AUTH_INVALID_TOKEN', 'Sessions are tracked from a verified refresh token payload', { status: 401 });
     }
+  }
+
+  function expiryFor(payload, accessPayload) {
+    if (typeof accessPayload?.sid !== 'string' || accessPayload.sid !== payload.sid
+      || typeof accessPayload.sub !== 'string' || accessPayload.sub !== payload.sub
+      || !Number.isFinite(accessPayload.exp) || accessPayload.token_use !== 'access') {
+      throw createError('AUTH_INVALID_TOKEN', 'Session access payload must be a verified access token for the same session', { status: 401 });
+    }
+    return Math.max(payload.exp, accessPayload.exp) * 1000 + clockToleranceSeconds * 1000;
   }
 
   const toSession = (record) => ({ ...record.value, expiresAt: new Date(record.expiresAt).toISOString() });
@@ -50,23 +59,24 @@ export function createSessionService({ store, revocationStore, clockToleranceSec
   return {
     /**
      * @param {import('./jwt.js').TokenPayload} payload The new pair's verified refresh payload.
-     * @param {{device?: Record<string, any>}} [options] Text to show, such as a name, browser or IP.
+     * @param {{device?: Record<string, any>, accessPayload: import('./jwt.js').TokenPayload}} options Text to show, such as a name, browser or IP, and the verified access payload from the same token pair.
      * @returns {Promise<void>}
      */
-    async track(payload, { device = {} } = {}) {
+    async track(payload, { device = {}, accessPayload } = {}) {
       assertRefreshPayload(payload);
       const at = new Date(now()).toISOString();
       const value = { id: payload.sid, subject: payload.sub, createdAt: at, lastSeenAt: at, device };
-      if (!(await store.insert(keyFor(value.id), value, { group: groupFor(value.subject), order: now(), expiresAt: payload.exp * 1000 + clockToleranceSeconds * 1000 }))) {
+      if (!(await store.insert(keyFor(value.id), value, { group: groupFor(value.subject), order: now(), expiresAt: expiryFor(payload, accessPayload) }))) {
         throw createError('AUTH_SESSION_EXISTS', 'This session is already tracked', { status: 409 });
       }
     },
 
-    /** Records activity. False when the session is unknown or was ended. @param {import('./jwt.js').TokenPayload} payload @returns {Promise<boolean>} */
-    async touch(payload) {
+    /** Records activity. False when the session is unknown or was ended. @param {import('./jwt.js').TokenPayload} payload @param {{accessPayload: import('./jwt.js').TokenPayload}} options @returns {Promise<boolean>} */
+    async touch(payload, { accessPayload } = {}) {
       assertRefreshPayload(payload);
+      const tokenExpiry = expiryFor(payload, accessPayload);
       const updated = await updateRecord(store, keyFor(payload.sid), (record) => (record?.value.subject === payload.sub
-        ? { value: { ...record.value, lastSeenAt: new Date(now()).toISOString() }, group: record.group, order: record.order, expiresAt: Math.max(record.expiresAt, payload.exp * 1000 + clockToleranceSeconds * 1000) }
+        ? { value: { ...record.value, lastSeenAt: new Date(now()).toISOString() }, group: record.group, order: record.order, expiresAt: Math.max(record.expiresAt, tokenExpiry) }
         : undefined));
       return updated !== undefined;
     },

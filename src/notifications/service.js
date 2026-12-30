@@ -27,8 +27,11 @@ export class NotificationService {
   /**
    * @param {{adapters?: Record<string, {send: (message: ServiceNotificationMessage) => Promise<ServiceChannelDelivery>}>, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, scheduler?: NotificationSchedulerLike, maxScheduleAttempts?: number, retryDelayMs?: number, retryBackoffFactor?: number, maxRetryDelayMs?: number, onDeadLetter?: any, deadLetterStore?: DeadLetterStoreLike|any, retryPartialFailures?: boolean, policy?: import('../auth/policy.js').AccessPolicy|Record<string, import('../auth/rbac.js').AccessRequirements>, roleRegistry?: object, idempotency?: import('./idempotency.js').NotificationIdempotency, preferences?: import('./preferences.js').NotificationPreferencesLike, essentialCategories?: string[], skipPermanentFailures?: boolean, audit?: import('../shared/audit.js').AuditSinkLike}} [options]
    *   `essentialCategories` ignore preferences (security alerts, receipts).
-   *   `skipPermanentFailures` dead-letters a delivery at once when the adapter
-   *   reports `details.retryable: false`.
+   *   `skipPermanentFailures` dead-letters permanent failures at once for
+   *   all-channel deliveries. In a fallback chain, permanently failed
+   *   alternatives are removed from retries while remaining alternatives can
+   *   still deliver; the fallback request is dead-lettered once if that chain
+   *   is exhausted.
    */
   constructor({ adapters = {}, logger = noopLogger, scheduler, maxScheduleAttempts = 3, retryDelayMs = 60_000, retryBackoffFactor = 1, maxRetryDelayMs, onDeadLetter, deadLetterStore, retryPartialFailures = true, policy, roleRegistry, idempotency, preferences, essentialCategories = [], skipPermanentFailures = false, audit } = {}) {
     this.adapters = adapters;
@@ -92,9 +95,7 @@ export class NotificationService {
     }
     const { result, replayed } = await this.idempotency.run({
       key: idempotencyKey,
-      scope: typeof idempotencyScope === 'object' && idempotencyScope?.shared === true
-        ? idempotencyScope.scope
-        : `principal:${principal?.id ?? ''}:${typeof idempotencyScope === 'string' ? idempotencyScope : 'default'}`,
+      scope: notificationIdempotencyScope(idempotencyScope, principal),
       request: { action, notification }
     }, async (id) => {
       const { notification: _notification, deliveries, ...rest } = await operation({ ...notification, idempotencyKey: id });
@@ -343,17 +344,15 @@ export class NotificationService {
         let needsRetry;
         let givenUp;
         if (isFallback) {
-          // A fallback chain is one delivery unit.  Once one alternative
-          // succeeds, the chain is complete and must not be retried or split
-          // into another dead-letter record.  A permanent failure only ends
-          // the chain when every attempted alternative is permanent.
+          // A fallback chain is one delivery unit. Once one alternative
+          // succeeds, the chain is complete and must not be split into
+          // multiple dead-letter records. Permanently failed alternatives are
+          // excluded from retries while viable alternatives remain.
           givenUp = this.skipPermanentFailures
             && delivery.status !== DELIVERY_STATUS.SENT
             && allFailedChannels.length > 0
             && allFailedChannels.every((channel) => permanentlyFailed.includes(channel));
-          needsRetry = delivery.status === DELIVERY_STATUS.FAILED
-            && allFailedChannels.length > 0
-            && !givenUp;
+          needsRetry = delivery.status === DELIVERY_STATUS.FAILED && failedChannels.length > 0 && !givenUp;
         } else {
           needsRetry = failedChannels.length > 0
             ? delivery.status === DELIVERY_STATUS.FAILED || (this.retryPartialFailures && delivery.status === DELIVERY_STATUS.PARTIAL)
@@ -374,7 +373,7 @@ export class NotificationService {
           retainedEntry = { ...entry, notification: retryNotification(entry.notification, failedChannels) };
         }
         const retry = needsRetry
-          ? await this.#queueRetry(entry, retryEntries, nowDate, isFallback ? allFailedChannels : failedChannels)
+          ? await this.#queueRetry(entry, retryEntries, nowDate, failedChannels)
           : undefined;
         results.push({
           notificationId: entry.notification.id,
@@ -631,14 +630,31 @@ function describeDelivery({ status, deliveries = [], suppressedChannels, replaye
   };
 }
 
+function notificationIdempotencyScope(idempotencyScope, principal) {
+  if (idempotencyScope === undefined) {
+    return JSON.stringify(['principal', principal?.id ?? null, 'default']);
+  }
+  if (typeof idempotencyScope === 'string' && idempotencyScope.length > 0) {
+    return JSON.stringify(['principal', principal?.id ?? null, 'custom', idempotencyScope]);
+  }
+  if (
+    idempotencyScope !== null &&
+    typeof idempotencyScope === 'object' &&
+    !Array.isArray(idempotencyScope) &&
+    idempotencyScope.shared === true &&
+    typeof idempotencyScope.scope === 'string' &&
+    idempotencyScope.scope.length > 0
+  ) {
+    return JSON.stringify(['shared', idempotencyScope.scope]);
+  }
+  throw createError('NOTIFICATION_INVALID_IDEMPOTENCY_SCOPE', 'idempotencyScope must be a non-empty string or { shared: true, scope: non-empty string }', { status: 400 });
+}
+
 /**
  * Narrows a retried notification to the channels that failed so already
  * delivered channels are not sent twice.
  */
 function retryNotification(notification, failedChannels) {
-  if (notification.strategy === DELIVERY_STRATEGY.FALLBACK) {
-    return notification;
-  }
   const channels = normalizeChannels(notification);
   if (failedChannels.length === 0 || failedChannels.length === channels.length) {
     return notification;

@@ -291,6 +291,33 @@ test('a passkey counter going backwards is refused', async () => {
   await attempt(6);
 });
 
+test('passkey authentication rejects a credential record replaced after signature verification', async () => {
+  const { passkeys, store, authenticator } = await registered();
+  const options = await passkeys.startAuthentication();
+  const credential = signed(authenticator.get(options));
+  const key = `passkey:${hashKey(authenticator.id)}`;
+  const get = store.get.bind(store);
+  let initialRead = true;
+  store.get = async (target) => {
+    const record = await get(target);
+    if (target === key && initialRead) {
+      initialRead = false;
+      return record;
+    }
+    if (target === key && !initialRead) {
+      store.get = get;
+      await store.replace(key, { ...record.value, subject: 'u2' }, { version: record.version });
+      return get(key);
+    }
+    return record;
+  };
+
+  await assert.rejects(passkeys.finishAuthentication({ ...credential }), { code: 'AUTH_INVALID_PASSKEY' });
+  const replaced = await get(key);
+  assert.equal(replaced.value.subject, 'u2');
+  assert.equal(replaced.value.signCount, 0);
+});
+
 test('synced passkeys without a counter keep working and use the generic passkey method', async () => {
   const { passkeys, authenticator } = await registered({}, { flags: 0x1d });
   for (let index = 0; index < 2; index += 1) {

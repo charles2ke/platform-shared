@@ -36,6 +36,12 @@ test('Mongo record store uses Unicode-safe prefix ranges and zero limits', async
   assert.deepEqual((await store.list({ prefix: '😀', limit: 0 })).map(({ key }) => key), []);
   assert.deepEqual((await store.list({ prefix: '😀' })).map(({ key }) => key), ['😀-one', '😀-two']);
   assert.deepEqual(findFilter.$and[0].key, { $gte: '😀', $lt: '😁' });
+
+  await store.insert('prefix\uD7FF-one', 4);
+  await store.insert('prefix\uE000-other', 5);
+  assert.deepEqual((await store.list({ prefix: 'prefix\uD7FF' })).map(({ key }) => key), ['prefix\uD7FF-one']);
+  assert.deepEqual(findFilter.$and[0].key, { $gte: 'prefix\uD7FF', $lt: 'prefix\uE000' });
+  assert.equal(await store.count({ prefix: 'prefix\uD7FF' }), 1);
 });
 
 test('Mongo record store propagates the resilience abort signal', async () => {

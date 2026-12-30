@@ -516,12 +516,14 @@ The client uses the authorization code flow with PKCE, state and nonce. Accounts
 
 ```js
 const sessions = createSessionService({ store, revocationStore });
-await sessions.track(refreshPayload, { device: { name: 'Pixel 9' } });
+const refreshPayload = verifyToken(refreshToken, { secret, expectedUse: 'refresh' });
+const accessPayload = verifyToken(accessToken, { secret, expectedUse: 'access' });
+await sessions.track(refreshPayload, { accessPayload, device: { name: 'Pixel 9' } });
 await sessions.list(subject, { currentSessionId: principal.sessionId });
 await sessions.revoke({ subject, sessionId });
 ```
 
-`refreshPayload` is the verified refresh token. Pass `sessionId: refreshPayload.sid` when rotating and call `touch()` with the new refresh payload, so each device stays one entry.
+`refreshPayload` and `accessPayload` are verified token payloads from the same pair. Supplying both keeps the session record until both tokens expire, including when the access token outlives the refresh token. Pass `sessionId: refreshPayload.sid` when rotating and call `touch()` with the new refresh and access payloads, so each device stays one entry.
 
 ### Organisations and invitations
 
@@ -535,7 +537,7 @@ const member = await organizations.principalFor({ organizationId: id, principal 
 authorize(member, { permissions: ['doc:write'] });
 ```
 
-`principalFor()` replaces the global roles and permissions with those of the organisation. Roles are named `org:<role>`, so they never match a global role. Permissions such as `*` are not renamed: use this principal only for things the organisation owns, not for `ProfileService` or other global services. People outside the organisation get a 404.
+`principalFor()` replaces the global roles and permissions with those of the organisation. Roles are named `org:<role>`. The `org:` namespace is reserved: global role registries may neither define nor inherit those role names, and global role expansion ignores scoped roles. Permissions such as `*` are not renamed: use this principal only for things the organisation owns, not for `ProfileService` or other global services. People outside the organisation get a 404.
 
 ### Record who did what
 
@@ -554,7 +556,9 @@ const notifications = new NotificationService({ adapters, idempotency: createNot
 await notifications.send(message, { idempotencyKey: `order-${order.id}-shipped` });
 ```
 
-A repeated call returns the first result with `replayed: true`. Reusing a key for a different notification, or while the first call is still running, fails with 409. If nothing was delivered the key is free again. Keys last 24 hours and belong to one principal. After a crash in the middle of a send, the key unlocks after `lockSeconds` (300) and a repeat may deliver again, unless the provider also removes duplicates (Resend does; Twilio does not).
+A repeated call returns the first result with `replayed: true`. Reusing a key for a different notification, or while the first call is still running, fails with 409. If nothing was delivered the key is free again. Keys last 24 hours and are scoped to the principal; pass a string `idempotencyScope` to further separate a principal's keys. Use `{ shared: true, scope: '...' }` only when intentionally sharing a key across principals. After a crash in the middle of a send, the key unlocks after `lockSeconds` (300) and a repeat may deliver again, unless the provider also removes duplicates (Resend does; Twilio does not).
+
+When upgrading from an earlier implementation of idempotency scopes, old and new scope encodings do not deduplicate each other. Drain in-flight work before switching instances together.
 
 ### Respect channel preferences
 
@@ -603,7 +607,7 @@ const adapters = {
 new NotificationService({ adapters, skipPermanentFailures: true });
 ```
 
-Failures carry `details.retryable` and `details.providerCode`. With `skipPermanentFailures`, failures that cannot succeed (such as an invalid number) are dead-lettered at once instead of retried. Delete a device token when FCM answers `UNREGISTERED`.
+Failures carry `details.retryable` and `details.providerCode`. With `skipPermanentFailures`, failures that cannot succeed (such as an invalid number) are not retried. For `strategy: 'fallback'`, a permanently failed alternative is removed from the retry chain while other alternatives remain; the fallback notification is dead-lettered once only if the remaining chain is exhausted. For other strategies, permanently failed channels are dead-lettered immediately. Delete a device token when FCM answers `UNREGISTERED`.
 
 ## Downstream integration approach
 

@@ -15,7 +15,7 @@ function prefixUpperBound(prefix) {
   for (let index = characters.length - 1; index >= 0; index -= 1) {
     const codePoint = characters[index].codePointAt(0);
     if (codePoint < 0x10ffff) {
-      characters[index] = String.fromCodePoint(codePoint + 1);
+      characters[index] = String.fromCodePoint(codePoint === 0xd7ff ? 0xe000 : codePoint + 1);
       return characters.slice(0, index + 1).join('');
     }
   }

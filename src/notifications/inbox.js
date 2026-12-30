@@ -78,6 +78,7 @@ export function createInbox({ store, retentionSeconds = 90 * 86_400, now = () =>
       const groups = unreadOnly ? [false] : [false, true];
       const records = [];
       for (const read of groups) {
+        let fetched = 0;
         for await (const record of iterateRecords(store, {
           group: groupFor(recipientId, read),
           descending: true,
@@ -85,6 +86,10 @@ export function createInbox({ store, retentionSeconds = 90 * 86_400, now = () =>
           limit: limit + 1
         })) {
           records.push(record);
+          fetched += 1;
+          if (fetched === limit + 1) {
+            break;
+          }
         }
       }
       // An item marked read between the two queries shows up in both.

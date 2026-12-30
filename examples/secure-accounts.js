@@ -63,6 +63,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
   };
 
   const readRefreshToken = (token) => verifyToken(token, { ...tokenOptions, expectedUse: 'refresh' });
+  const readAccessToken = (token) => verifyToken(token, { ...tokenOptions, expectedUse: 'access' });
   const startSession = async (account, { methods, mfa, device }) => {
     if (!account) {
       throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
@@ -73,7 +74,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       && current.emailVerified === account.emailVerified
       && JSON.stringify(current.roles) === JSON.stringify(account.roles);
     const tokens = issueTokenPair({ subject: account.id, roles: account.roles, claims: createAuthenticationClaims({ methods, mfa }), ...tokenOptions });
-    await sessions.track(readRefreshToken(tokens.refreshToken), { device });
+    await sessions.track(readRefreshToken(tokens.refreshToken), { accessPayload: readAccessToken(tokens.accessToken), device });
     const currentAccount = await accountStore.findById(account.id);
     if (!sameAccount(currentAccount)) {
       await sessions.revoke({ subject: account.id, sessionId: tokens.sessionId });
@@ -188,7 +189,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     refresh: async (refreshToken) => {
       const { sid: sessionId } = readRefreshToken(refreshToken);
       const tokens = await rotateSharedTokenPair(refreshToken, { ...tokenOptions, revocationStore, sessionId });
-      await sessions.touch(readRefreshToken(tokens.refreshToken));
+      await sessions.touch(readRefreshToken(tokens.refreshToken), { accessPayload: readAccessToken(tokens.accessToken) });
       return tokens;
     },
 

@@ -20,6 +20,9 @@ const GROUP = 'revocation';
  *
  * Call `refresh()` before serving traffic, then `start()`. Await `flush()`
  * after revoking when the response must only be sent once it is durable.
+ * Rotation reads the canonical records for the presented token directly;
+ * it does not refresh the rest of the cache. Record-store reads must observe
+ * completed revocation writes, and writers must use this store's key format.
  */
 export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
   #store;
@@ -130,6 +133,24 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     return this.#insertToken(payload);
   }
 
+  /**
+   * Loads the records relevant to one verified token without a full refresh.
+   * Local pending revocations remain in the cache. This does not update
+   * `lastRefreshedAt` or synchronize revocations for other tokens.
+   * @param {any} payload
+   * @returns {Promise<void>}
+   */
+  async refreshToken(payload) {
+    const keys = [];
+    if (typeof payload?.jti === 'string' && payload.jti.length > 0) keys.push(this.#tokenKey(payload.jti));
+    if (typeof payload?.sid === 'string' && payload.sid.length > 0) keys.push(`revocation:session:${hashKey(payload.sid)}`);
+    if (typeof payload?.sub === 'string' && payload.sub.length > 0) keys.push(`revocation:subject:${hashKey(payload.sub)}`);
+    const records = await Promise.all(keys.map((key) => this.#store.get(key)));
+    for (const record of records) {
+      if (record) this.#cache(record.value);
+    }
+  }
+
   /** Waits for local revocations to be stored. Throws, and keeps them queued, when that fails. @returns {Promise<void>} */
   async flush() {
     const results = await Promise.allSettled([...this.#unsaved].map(([key, write]) => {
@@ -179,15 +200,19 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     // Reconcile the full retained set: an entry inserted behind a paging
     // cursor while a pull is in progress must still be found on a later pull.
     for await (const { value } of iterateRecords(this.#store, { group: GROUP, limit: 1_000 })) {
-      if (value.type === 'token') {
-        super.revokeToken({ jti: value.id, exp: value.exp });
-      } else if (value.type === 'session') {
-        super.revokeSession(value.id);
-      } else {
-        super.revokeSubject(value.id, { issuedBefore: value.cutoff * 1000 });
-      }
+      this.#cache(value);
     }
     this.#refreshedAt = startedAt;
+  }
+
+  #cache(value) {
+    if (value.type === 'token') {
+      super.revokeToken({ jti: value.id, exp: value.exp });
+    } else if (value.type === 'session') {
+      super.revokeSession(value.id);
+    } else {
+      super.revokeSubject(value.id, { issuedBefore: value.cutoff * 1000 });
+    }
   }
 
   /** Refreshes on an interval, retrying unsaved writes, until `stop()`. */
@@ -226,7 +251,11 @@ export async function rotateSharedTokenPair(refreshToken, options) {
     throw createError('AUTH_INVALID_REVOCATION_STORE', 'rotateSharedTokenPair() needs a SharedTokenRevocationStore', { status: 500 });
   }
   const payload = verifyToken(refreshToken, { .../** @type {any} */ (options), revocationStore: undefined, expectedUse: 'refresh' });
-  await revocationStore.refresh();
+  if (typeof revocationStore.refreshToken === 'function') {
+    await revocationStore.refreshToken(payload);
+  } else {
+    await revocationStore.refresh();
+  }
   // Only the claim says whether this token was used before. The in-memory
   // state may already contain this very claim, pulled by a background refresh.
   const claimed = !revocationStore.isRevoked(payload) && await revocationStore.claimToken(payload);

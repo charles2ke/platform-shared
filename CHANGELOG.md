@@ -23,7 +23,7 @@ Everything new is opt-in. Existing exports, tokens and stored data keep working.
 
 ### Migrating from 0.2.x
 
-1. Update the package. No code change is required.
+1. Update the package. The `org:` role namespace is reserved for organisation roles: rename any global roles with that prefix and update references to them.
 2. If you `switch` over delivery statuses or channels exhaustively, add `suppressed` and `inbox`. They appear only once you configure preferences or the inbox.
 3. **More than one instance?** Move the in-memory stores to a shared record store, one at a time:
 

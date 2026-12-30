@@ -17,6 +17,7 @@ import {
   issueToken,
   issueTokenPair,
   ONE_TIME_TOKEN_PURPOSE,
+  resolvePrincipal,
   rotateSharedTokenPair,
   rotateTokenPair,
   SharedTokenRevocationStore,
@@ -194,7 +195,10 @@ test('sessions are listed per user and revoked one at a time', async () => {
   const sessions = createSessionService({ store: new InMemoryRecordStore(), revocationStore, audit });
   const signIn = async (subject, name) => {
     const pair = issueTokenPair({ subject, secret });
-    await sessions.track(verifyToken(pair.refreshToken, { secret }), { device: { name } });
+    await sessions.track(verifyToken(pair.refreshToken, { secret }), {
+      accessPayload: verifyToken(pair.accessToken, { secret }),
+      device: { name }
+    });
     return pair;
   };
   const phone = await signIn('u1', 'Phone');
@@ -205,10 +209,14 @@ test('sessions are listed per user and revoked one at a time', async () => {
 
   await assert.rejects(sessions.revoke({ subject: 'u1', sessionId: other.sessionId }), { code: 'AUTH_SESSION_NOT_FOUND' });
   const rotated = rotateTokenPair(phone.refreshToken, { secret, revocationStore, sessionId: phone.sessionId });
-  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret })), true);
+  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret }), {
+    accessPayload: verifyToken(rotated.accessToken, { secret })
+  }), true);
   await sessions.revoke({ subject: 'u1', sessionId: phone.sessionId });
   assert.throws(() => verifyToken(rotated.accessToken, { secret, revocationStore }), { code: 'AUTH_TOKEN_REVOKED' });
-  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret })), false, 'an ended session is not revived');
+  assert.equal(await sessions.touch(verifyToken(rotated.refreshToken, { secret }), {
+    accessPayload: verifyToken(rotated.accessToken, { secret })
+  }), false, 'an ended session is not revived');
   verifyToken(laptop.accessToken, { secret, revocationStore });
 
   await signIn('u1', 'Tablet');
@@ -227,14 +235,68 @@ test('session records remain available through verifier clock tolerance', async 
     clockToleranceSeconds: 15,
     now: () => time
   });
-  const pair = issueTokenPair({ subject: 'u1', secret, now: new Date(time), refreshTokenTtlSeconds: 1 });
-  await sessions.track(verifyToken(pair.refreshToken, { secret, now: new Date(time), expectedUse: 'refresh' }));
+  const pair = issueTokenPair({ subject: 'u1', secret, now: new Date(time), accessTokenTtlSeconds: 1, refreshTokenTtlSeconds: 1 });
+  await sessions.track(verifyToken(pair.refreshToken, { secret, now: new Date(time), expectedUse: 'refresh' }), {
+    accessPayload: verifyToken(pair.accessToken, { secret, now: new Date(time), expectedUse: 'access' })
+  });
   time += 1_000;
   assert.equal((await sessions.list('u1')).length, 1);
   time += 15_000;
   assert.equal((await sessions.list('u1')).length, 0);
   for (const clockToleranceSeconds of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => createSessionService({ store, revocationStore: new InMemoryTokenRevocationStore(), clockToleranceSeconds }), { code: 'AUTH_INVALID_CLOCK_TOLERANCE' });
+  }
+});
+
+test('session records expire only after both access and refresh tokens expire', async () => {
+  let time = 1_700_000_000_000;
+  const store = new InMemoryRecordStore({ now: () => time });
+  const sessions = createSessionService({ store, revocationStore: new InMemoryTokenRevocationStore(), now: () => time });
+  const pair = issueTokenPair({
+    subject: 'u1',
+    secret,
+    now: new Date(time),
+    accessTokenTtlSeconds: 30,
+    refreshTokenTtlSeconds: 10
+  });
+  await sessions.track(
+    verifyToken(pair.refreshToken, { secret, now: new Date(time), expectedUse: 'refresh' }),
+    { accessPayload: verifyToken(pair.accessToken, { secret, now: new Date(time), expectedUse: 'access' }) }
+  );
+
+  time += 11_000;
+  assert.equal((await sessions.list('u1')).length, 1, 'the still-valid access token keeps the session listed');
+
+  const refreshed = issueTokenPair({
+    subject: 'u1',
+    secret,
+    now: new Date(time),
+    accessTokenTtlSeconds: 60,
+    refreshTokenTtlSeconds: 20,
+    sessionId: pair.sessionId
+  });
+  assert.equal(await sessions.touch(
+    verifyToken(refreshed.refreshToken, { secret, now: new Date(time), expectedUse: 'refresh' }),
+    { accessPayload: verifyToken(refreshed.accessToken, { secret, now: new Date(time), expectedUse: 'access' }) }
+  ), true);
+  time += 21_000;
+  assert.equal((await sessions.list('u1')).length, 1, 'touch extends expiry through the new access token');
+  time += 39_000;
+  assert.equal((await sessions.list('u1')).length, 0);
+});
+
+test('session tracking requires matching verified access and refresh payloads', async () => {
+  const sessions = createSessionService({ store: new InMemoryRecordStore(), revocationStore: new InMemoryTokenRevocationStore() });
+  const pair = issueTokenPair({ subject: 'u1', secret });
+  const refreshPayload = verifyToken(pair.refreshToken, { secret });
+  const accessPayload = verifyToken(pair.accessToken, { secret });
+  await assert.rejects(sessions.track(refreshPayload), { code: 'AUTH_INVALID_TOKEN' });
+  for (const invalidPayload of [
+    { ...accessPayload, sub: 'u2' },
+    { ...accessPayload, sid: 'another-session' },
+    { ...accessPayload, token_use: 'refresh' }
+  ]) {
+    await assert.rejects(sessions.track(refreshPayload, { accessPayload: invalidPayload }), { code: 'AUTH_INVALID_TOKEN' });
   }
 });
 
@@ -606,11 +668,33 @@ test('organisation principals drop global rights', async () => {
   const principal = { id: 'vera', roles: ['superuser'], permissions: ['*'], claims: { amr: ['mfa'] } };
   const scoped = await organizations.principalFor({ organizationId, principal });
   authorize(scoped, { permissions: ['report:read'], amr: 'mfa' });
-  const globalPolicy = createAccessPolicy({ wipe: { permissions: ['wipe'] }, admin: { roles: ['viewer'] } }, { roleRegistry: createRoleRegistry({ viewer: ['*'] }) });
+  const globalPolicy = createAccessPolicy({
+    wipe: { permissions: ['wipe'] },
+    admin: { roles: ['viewer'] }
+  }, { roleRegistry: createRoleRegistry({ viewer: ['*'] }) });
   for (const action of globalPolicy.actions()) {
     assert.throws(() => globalPolicy.enforce(action, scoped), { code: 'AUTH_FORBIDDEN' }, 'a global role with the same name does not apply');
   }
   authorize(scoped, { roles: ['org:viewer'] });
   assert.throws(() => authorize(scoped, { permissions: ['report:write'] }), { code: 'AUTH_FORBIDDEN' });
   await assert.rejects(organizations.principalFor({ organizationId, principal: { ...principal, id: 'eve' } }), { code: 'ORGANIZATION_NOT_FOUND' });
+});
+
+test('global role registries cannot claim or expand organization roles', () => {
+  assert.throws(() => createRoleRegistry({ 'org:viewer': ['*'] }), { code: 'AUTH_INVALID_ROLE_REGISTRY' });
+  assert.throws(() => createRoleRegistry({ administrator: { permissions: ['*'], inherits: ['org:viewer'] } }), { code: 'AUTH_INVALID_ROLE_REGISTRY' });
+
+  const stringRole = resolvePrincipal({ id: 'vera', roles: 'reader' }, createRoleRegistry({ reader: ['report:read'] }));
+  assert.deepEqual(stringRole.effectiveRoles, ['reader']);
+  assert.deepEqual(stringRole.permissions, ['report:read']);
+
+  const resolved = resolvePrincipal(
+    { id: 'vera', roles: ['org:viewer'], permissions: ['report:read'] },
+    {
+      rolesFor: (roles) => roles.includes('org:viewer') ? ['org:viewer', 'superuser'] : roles,
+      permissionsFor: (roles) => roles.includes('org:viewer') ? ['*'] : []
+    }
+  );
+  assert.deepEqual(resolved.effectiveRoles, ['org:viewer']);
+  assert.deepEqual(resolved.permissions, ['report:read']);
 });

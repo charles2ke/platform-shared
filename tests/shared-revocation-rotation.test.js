@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { issueTokenPair, rotateSharedTokenPair, SharedTokenRevocationStore, verifyToken } from '../src/auth/index.js';
+import { InMemoryRecordStore } from '../src/shared/index.js';
+
+const secret = 'account-test-secret-0123456789abcdef';
+
+test('rotation checks only relevant persisted revocations without a full refresh', async () => {
+  for (const kind of ['token', 'session', 'subject']) {
+    const store = new InMemoryRecordStore();
+    const remote = new SharedTokenRevocationStore({ store });
+    const local = new SharedTokenRevocationStore({ store });
+    const pair = issueTokenPair({ subject: 'user', secret });
+    const payload = verifyToken(pair.refreshToken, { secret });
+    if (kind === 'token') remote.revokeToken(payload);
+    if (kind === 'session') remote.revokeSession(payload.sid);
+    if (kind === 'subject') remote.revokeSubject(payload.sub, { issuedBefore: payload.iat * 1000 });
+    remote.revokeSession('unrelated');
+    await remote.flush();
+    store.list = async () => { throw new Error('unexpected full scan'); };
+
+    let reuse = 0;
+    await assert.rejects(rotateSharedTokenPair(pair.refreshToken, {
+      secret, revocationStore: local, revokeSubjectOnReuse: false, onReuseDetected: () => { reuse += 1; }
+    }), { code: 'AUTH_REFRESH_TOKEN_REUSED' }, kind);
+    assert.equal(reuse, 1, kind);
+    assert.equal(local.isRevoked({ sid: 'unrelated' }), false);
+    assert.equal(local.lastRefreshedAt, undefined);
+  }
+});
+
+test('rotation respects subject cutoff and cached local revocations', async () => {
+  const store = new InMemoryRecordStore();
+  const remote = new SharedTokenRevocationStore({ store });
+  const local = new SharedTokenRevocationStore({ store });
+  const pair = issueTokenPair({ subject: 'user', secret });
+  const payload = verifyToken(pair.refreshToken, { secret });
+  remote.revokeSubject(payload.sub, { issuedBefore: (payload.iat - 1) * 1000 });
+  await remote.flush();
+  store.list = async () => { throw new Error('unexpected full scan'); };
+  await rotateSharedTokenPair(pair.refreshToken, { secret, revocationStore: local });
+
+  const next = issueTokenPair({ subject: 'other', secret });
+  const insert = store.insert.bind(store);
+  store.insert = async () => { throw new Error('offline'); };
+  local.revokeSession(next.sessionId);
+  await assert.rejects(rotateSharedTokenPair(next.refreshToken, {
+    secret, revocationStore: local, revokeSubjectOnReuse: false
+  }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
+  store.insert = insert;
+  await local.flush();
+});
+
+test('lookup failures fail closed before claiming and parallel rotation still has one winner', async () => {
+  const store = new InMemoryRecordStore();
+  const instances = [new SharedTokenRevocationStore({ store }), new SharedTokenRevocationStore({ store })];
+  const { refreshToken } = issueTokenPair({ subject: 'user', secret });
+  const get = store.get.bind(store);
+  const insert = store.insert.bind(store);
+  let claims = 0;
+  store.get = async () => { throw new Error('offline'); };
+  store.insert = async (...args) => { claims += 1; return insert(...args); };
+  await assert.rejects(rotateSharedTokenPair(refreshToken, { secret, revocationStore: instances[0] }), /offline/);
+  assert.equal(claims, 0);
+
+  store.get = get;
+  store.list = async () => { throw new Error('unexpected full scan'); };
+  const results = await Promise.allSettled(instances.map((revocationStore) =>
+    rotateSharedTokenPair(refreshToken, { secret, revocationStore })));
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find((result) => result.status === 'rejected').reason.code, 'AUTH_REFRESH_TOKEN_REUSED');
+});
