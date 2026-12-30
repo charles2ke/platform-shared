@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CHANNELS, ChannelAdapter, DeadLetterStore, InMemoryDeadLetterQueue, DELIVERY_STATUS, InMemoryNotificationScheduler, MockChannelAdapter, NotificationScheduler, NotificationService, renderTemplate } from '../src/notifications/index.js';
+import { createError } from '../src/shared/errors.js';
 
 test('renders notification template variables', () => {
   assert.equal(renderTemplate('Hello {{ user.name }}', { user: { name: 'Charles' } }), 'Hello Charles');
@@ -451,6 +452,73 @@ test('fallback retries remain a complete ordered channel unit', async () => {
   assert.deepEqual(summary.results[0].retryChannels, [CHANNELS.EMAIL, CHANNELS.PUSH]);
   const [pending] = await service.listScheduled();
   assert.deepEqual(pending.notification.channels, [CHANNELS.EMAIL, CHANNELS.PUSH]);
+});
+
+test('fallback does not dead-letter permanently failed alternatives that can be replaced by success', async () => {
+  let emailAttempts = 0;
+  const email = {
+    send: async () => {
+      emailAttempts++;
+      throw createError('EMAIL_PERMANENT', 'email rejected', { details: { retryable: false } });
+    }
+  };
+  const push = new MockChannelAdapter({ channel: CHANNELS.PUSH, fail: true });
+  const deadLetterStore = new InMemoryDeadLetterQueue();
+  const service = new NotificationService({
+    adapters: { email, push },
+    deadLetterStore,
+    skipPermanentFailures: true,
+    maxScheduleAttempts: 3,
+    retryDelayMs: 60_000
+  });
+  await service.schedule({
+    id: 'fallback-permanent-recovery',
+    channels: [CHANNELS.EMAIL, CHANNELS.PUSH],
+    strategy: 'fallback',
+    body: 'hi'
+  }, new Date('2026-01-01T00:00:00Z'));
+
+  const first = await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') });
+  assert.equal(first.retried, 1);
+  assert.equal(first.deadLettered, 0);
+  assert.equal(await deadLetterStore.size(), 0);
+
+  push.fail = false;
+  const second = await service.dispatchScheduled({ now: new Date('2026-01-01T01:00:00Z') });
+  assert.equal(second.status, DELIVERY_STATUS.SENT);
+  assert.equal(second.deadLettered, 0);
+  assert.equal(await deadLetterStore.size(), 0);
+  assert.equal(push.deliveries.length, 1);
+  assert.equal(emailAttempts, 2);
+});
+
+test('fallback permanent exhaustion creates one chain dead-letter', async () => {
+  const failing = (channel) => ({
+    send: async () => {
+      throw createError(`${channel}_PERMANENT`, `${channel} rejected`, { details: { retryable: false } });
+    }
+  });
+  const deadLetterStore = new InMemoryDeadLetterQueue();
+  const service = new NotificationService({
+    adapters: { email: failing('EMAIL'), push: failing('PUSH') },
+    deadLetterStore,
+    skipPermanentFailures: true,
+    maxScheduleAttempts: 3
+  });
+  await service.schedule({
+    id: 'fallback-permanent-exhausted',
+    channels: [CHANNELS.EMAIL, CHANNELS.PUSH],
+    strategy: 'fallback',
+    body: 'hi'
+  }, new Date('2026-01-01T00:00:00Z'));
+
+  const summary = await service.dispatchScheduled({ now: new Date('2026-01-01T00:00:00Z') });
+  assert.equal(summary.deadLettered, 1);
+  const records = await deadLetterStore.list();
+  assert.equal(records.length, 1);
+  assert.equal(records[0].notification.id, 'fallback-permanent-exhausted');
+  assert.deepEqual(records[0].notification.channels, [CHANNELS.EMAIL, CHANNELS.PUSH]);
+  assert.deepEqual(records[0].channels, [CHANNELS.EMAIL, CHANNELS.PUSH]);
 });
 
 test('keeps partial deliveries pending only when partial retries are enabled', async () => {

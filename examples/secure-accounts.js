@@ -48,16 +48,34 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
   });
   const digest = createNotificationDigest({ store, service: notifications, now });
 
-  const sendSecurityEmail = (account, subject, body) => notifications.send({
-    channel: 'email', category: 'security', bypassQuietHours: true, to: { userId: account.id, email: account.email }, subject, body
-  });
+  const sendSecurityEmail = async (account, subject, body) => {
+    const delivery = await notifications.send({
+      channel: 'email', category: 'security', bypassQuietHours: true, to: { userId: account.id, email: account.email }, subject, body
+    });
+    if (delivery.status === 'failed' || delivery.status === 'partial') {
+      const failure = delivery.deliveries?.find((item) => item.status === 'failed')?.error;
+      throw createError(failure?.code ?? 'NOTIFICATION_DELIVERY_FAILED', 'The security email could not be delivered', {
+        status: 502,
+        details: failure?.details
+      });
+    }
+    return delivery;
+  };
 
   const readRefreshToken = (token) => verifyToken(token, { ...tokenOptions, expectedUse: 'refresh' });
   const startSession = async (account, { methods, mfa, device }) => {
+    if (!account) {
+      throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
+    }
+    const sameAccount = (current) => current
+      && current.passwordHash === account.passwordHash
+      && current.email === account.email
+      && current.emailVerified === account.emailVerified
+      && JSON.stringify(current.roles) === JSON.stringify(account.roles);
     const tokens = issueTokenPair({ subject: account.id, roles: account.roles, claims: createAuthenticationClaims({ methods, mfa }), ...tokenOptions });
     await sessions.track(readRefreshToken(tokens.refreshToken), { device });
     const currentAccount = await accountStore.findById(account.id);
-    if (!currentAccount || currentAccount.passwordHash !== account.passwordHash) {
+    if (!sameAccount(currentAccount)) {
       await sessions.revoke({ subject: account.id, sessionId: tokens.sessionId });
       throw createError('AUTH_ACCOUNT_CHANGED', 'The account changed while sign-in was completing', { status: 409 });
     }
@@ -181,25 +199,33 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
       const account = await accountStore.findByEmail(email);
       if (account) {
         const { token } = await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id, data: { passwordHash: account.passwordHash } });
-        await sendSecurityEmail(account, 'Reset your password', `${appUrl}/reset#${token}`);
+        try {
+          await sendSecurityEmail(account, 'Reset your password', `${appUrl}/reset#${token}`);
+        } catch (error) {
+          await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id });
+          throw error;
+        }
       }
     },
     resetPassword: async ({ token, password }) => {
-      const { subject, data } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token });
-      const account = await accountStore.findById(subject);
-      if (!account) {
-        throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
-      }
-      if (account.passwordHash !== data?.passwordHash) {
-        throw createError('AUTH_PASSWORD_RESET_STALE', 'The password changed after this reset link was issued', { status: 409 });
-      }
-      const passwordHash = await hashPassword(password, passwordOptions);
-      if (!(await accountStore.updatePasswordHash(subject, data.passwordHash, passwordHash))) {
-        throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The password changed while the reset was being processed', { status: 409 });
-      }
-      await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject });
-      await oneTimeTokens.revoke({ purpose: MFA_CHALLENGE, subject });
-      await sessions.revokeAll({ subject });
+      return oneTimeTokens.redeem({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, token }, async ({ subject, data }) => {
+        const account = await accountStore.findById(subject);
+        if (!account) {
+          throw createError('AUTH_ACCOUNT_NOT_FOUND', 'The account no longer exists', { status: 404 });
+        }
+        if (account.passwordHash !== data?.passwordHash) {
+          throw createError('AUTH_PASSWORD_RESET_STALE', 'The password changed after this reset link was issued', { status: 409 });
+        }
+        const passwordHash = await hashPassword(password, passwordOptions);
+        if (!(await accountStore.updatePasswordHash(subject, data.passwordHash, passwordHash))) {
+          throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The password changed while the reset was being processed', { status: 409 });
+        }
+        await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject });
+        await oneTimeTokens.revoke({ purpose: MFA_CHALLENGE, subject });
+        await sessions.revokeAll({ subject });
+      }, {
+        restoreOnError: (error) => error?.code === 'AUTH_PASSWORD_RESET_CONFLICT'
+      });
     },
 
     // Likes are collected into one inbox item per hour.

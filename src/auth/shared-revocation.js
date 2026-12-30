@@ -231,7 +231,7 @@ export async function rotateSharedTokenPair(refreshToken, options) {
   // state may already contain this very claim, pulled by a background refresh.
   const claimed = !revocationStore.isRevoked(payload) && await revocationStore.claimToken(payload);
   try {
-    return rotateTokenPair(refreshToken, {
+    const pair = rotateTokenPair(refreshToken, {
       .../** @type {any} */ (options),
       revocationStore: {
         isRevoked: (candidate) => !claimed || revocationStore.isRevoked({ ...candidate, jti: undefined }),
@@ -240,7 +240,12 @@ export async function rotateSharedTokenPair(refreshToken, options) {
         revokeSubject: (subject, subjectOptions) => revocationStore.revokeSubject(subject, subjectOptions)
       }
     });
-  } finally {
     await revocationStore.flush();
+    return pair;
+  } catch (error) {
+    if (error?.code === 'AUTH_REFRESH_TOKEN_REUSED') {
+      await revocationStore.flush().catch(() => undefined);
+    }
+    throw error;
   }
 }

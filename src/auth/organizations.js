@@ -60,6 +60,9 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
       // Outsiders cannot tell an organisation they do not belong to from none.
       throw notFound();
     }
+    if (member.role !== ownerRole && affectedRoles.some((role) => permissionsOf(role).length === 0)) {
+      throw forbidden();
+    }
     const holder = { permissions: permissionsOf(member.role) };
     if (![permission, ...affectedRoles.flatMap(permissionsOf)].every((required) => hasPermission(holder, required))) {
       throw forbidden();

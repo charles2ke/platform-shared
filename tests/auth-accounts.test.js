@@ -378,6 +378,32 @@ test('a background refresh during rotation is not mistaken for reuse', async () 
   await assert.rejects(rotateSharedTokenPair(refreshToken, { secret, revocationStore }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
 });
 
+test('shared refresh rotation surfaces flush failure and keeps the old token retryable', async () => {
+  const store = new InMemoryRecordStore();
+  const revocationStore = new SharedTokenRevocationStore({ store });
+  const { insert } = store;
+  let inserts = 0;
+  store.insert = async (...args) => {
+    inserts += 1;
+    if (inserts === 2) {
+      throw new Error('down');
+    }
+    return insert.call(store, ...args);
+  };
+  const { refreshToken } = issueTokenPair({ subject: 'u1', secret });
+  await assert.rejects(
+    rotateSharedTokenPair(refreshToken, { secret, revocationStore }),
+    /down/
+  );
+  store.insert = insert;
+  await revocationStore.flush();
+  await revocationStore.refresh();
+  await assert.rejects(
+    rotateSharedTokenPair(refreshToken, { secret, revocationStore }),
+    { code: 'AUTH_REFRESH_TOKEN_REUSED' }
+  );
+});
+
 test('shared login throttle counts parallel attempts exactly', async () => {
   let time = 0;
   const now = () => time;
@@ -506,7 +532,8 @@ test('organisation members can delegate only role permissions they hold', async 
       owner: ['*'],
       manager: ['organization:members', 'report:read'],
       reader: ['report:read'],
-      writer: ['report:write']
+      writer: ['report:write'],
+      finance: []
     }
   });
   const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'owner' });
@@ -518,6 +545,7 @@ test('organisation members can delegate only role permissions they hold', async 
   await assert.rejects(invite('manager', 'writer', 'writer'), { code: 'AUTH_FORBIDDEN' });
   await invite('manager', 'reader', 'reader');
   await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'reader', role: 'writer' }), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(invite('manager', 'finance', 'finance'), { code: 'AUTH_FORBIDDEN' });
   assert.equal((await organizations.setRole({ organizationId, actor: 'owner', subject: 'reader', role: 'writer' })).members.find(({ subject }) => subject === 'reader').role, 'writer');
 });
 

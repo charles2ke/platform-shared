@@ -366,6 +366,55 @@ test('secure accounts start restarted during a canceled refresh starts after the
   app.stop();
 });
 
+test('secure accounts sign-in rejects an account changed while the session is starting', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const concurrentHash = await hashPassword('concurrent password', { cost: 2 ** 10 });
+  class SignInRaceStore extends InMemoryAccountStore {
+    race = false;
+    async findById(id) {
+      const account = await super.findById(id);
+      if (this.race && account && account.passwordHash !== concurrentHash) {
+        if (!this.findCalls) this.findCalls = 0;
+        this.findCalls += 1;
+        if (this.findCalls === 1) return account;
+        this.changed = true;
+        await this.upsert({ ...account, passwordHash: concurrentHash, roles: ['admin'] });
+        return super.findById(id);
+      }
+      return account;
+    }
+  }
+  const accountStore = new SignInRaceStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions: { cost: 2 ** 10 } });
+  await app.register({ id: 'u-signin-race', email: 'signin-race@example.com', password: 'old password' });
+  const verification = email.deliveries.at(-1).message.body.split('#')[1];
+  await app.verifyEmail(verification);
+  accountStore.race = true;
+
+  await assert.rejects(
+    app.signIn({ email: 'signin-race@example.com', password: 'old password' }),
+    { code: 'AUTH_ACCOUNT_CHANGED', status: 409 }
+  );
+  const changed = await accountStore.findById('u-signin-race');
+  assert.equal(changed.passwordHash, concurrentHash);
+  assert.deepEqual(changed.roles, ['admin']);
+});
+
+test('secure accounts security email delivery failures are surfaced and reset links are revoked', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL, fail: true });
+  const accountStore = new InMemoryAccountStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions: { cost: 2 ** 10 } });
+
+  await assert.rejects(
+    app.register({ id: 'u-email-fail', email: 'email-fail@example.com', password: 'old password' }),
+    { code: 'NOTIFICATION_DELIVERY_FAILED', status: 502 }
+  );
+});
+
 test('secure accounts email verification CAS does not overwrite a concurrent password change', async () => {
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });

@@ -337,22 +337,44 @@ export class NotificationService {
         const preferences = await this.#preferencesFor(entry.notification);
         delivery = await this.#deliver(entry.notification, undefined, preferences);
         const permanentlyFailed = this.skipPermanentFailures ? permanentlyFailedChannelsOf(delivery) : [];
-        const failedChannels = failedChannelsOf(delivery).filter((channel) => !permanentlyFailed.includes(channel));
-        const needsRetry = failedChannels.length > 0
-          ? delivery.status === DELIVERY_STATUS.FAILED || (this.retryPartialFailures && delivery.status === DELIVERY_STATUS.PARTIAL)
-          : delivery.status === DELIVERY_STATUS.FAILED && permanentlyFailed.length === 0;
-        const givenUp = permanentlyFailed.length > 0 && delivery.status !== DELIVERY_STATUS.SENT;
+        const allFailedChannels = failedChannelsOf(delivery);
+        const failedChannels = allFailedChannels.filter((channel) => !permanentlyFailed.includes(channel));
+        const isFallback = entry.notification.strategy === DELIVERY_STRATEGY.FALLBACK;
+        let needsRetry;
+        let givenUp;
+        if (isFallback) {
+          // A fallback chain is one delivery unit.  Once one alternative
+          // succeeds, the chain is complete and must not be retried or split
+          // into another dead-letter record.  A permanent failure only ends
+          // the chain when every attempted alternative is permanent.
+          givenUp = this.skipPermanentFailures
+            && delivery.status !== DELIVERY_STATUS.SENT
+            && allFailedChannels.length > 0
+            && allFailedChannels.every((channel) => permanentlyFailed.includes(channel));
+          needsRetry = delivery.status === DELIVERY_STATUS.FAILED
+            && allFailedChannels.length > 0
+            && !givenUp;
+        } else {
+          needsRetry = failedChannels.length > 0
+            ? delivery.status === DELIVERY_STATUS.FAILED || (this.retryPartialFailures && delivery.status === DELIVERY_STATUS.PARTIAL)
+            : delivery.status === DELIVERY_STATUS.FAILED && permanentlyFailed.length === 0;
+          givenUp = permanentlyFailed.length > 0 && delivery.status !== DELIVERY_STATUS.SENT;
+        }
         if (givenUp) {
-          retainedEntry = failedChannels.length > 0
+          retainedEntry = !isFallback && failedChannels.length > 0
             ? { ...entry, notification: retryNotification(entry.notification, failedChannels) }
             : entry;
-          await this.#deadLetter({ ...entry, notification: retryNotification(entry.notification, permanentlyFailed) }, 'permanent-failure', permanentlyFailed);
+          await this.#deadLetter(
+            isFallback ? entry : { ...entry, notification: retryNotification(entry.notification, permanentlyFailed) },
+            'permanent-failure',
+            isFallback ? allFailedChannels : permanentlyFailed
+          );
         }
         if (needsRetry) {
           retainedEntry = { ...entry, notification: retryNotification(entry.notification, failedChannels) };
         }
         const retry = needsRetry
-          ? await this.#queueRetry(entry, retryEntries, nowDate, failedChannels)
+          ? await this.#queueRetry(entry, retryEntries, nowDate, isFallback ? allFailedChannels : failedChannels)
           : undefined;
         results.push({
           notificationId: entry.notification.id,
