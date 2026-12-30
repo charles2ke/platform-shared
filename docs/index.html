@@ -208,6 +208,7 @@ import { loadConfig, PlatformError } from '@charles2ke/platform-shared/shared';<
         <li><code>needsRehash()</code> upgrades stored hashes after a successful login</li>
         <li><code>createLoginThrottle()</code> locks a key after repeated failures (<code>AUTH_LOGIN_LOCKED</code>, 429)</li>
         <li><code>recordFailure()</code> before the password check and <code>recordSuccess()</code> after, per account or IP key</li>
+        <li><code>createSharedLoginThrottle()</code> returns an attempt from <code>attempt(key)</code>; pass it to <code>recordSuccess(key, attempt)</code> so a slower success cannot clear newer failures or a lockout</li>
         <li><code>MongoAccountStore</code> persistent accounts with case-insensitive email lookup</li>
       </ul>
     </div>
@@ -317,7 +318,7 @@ await profiles.update(id, { timezone: 'Africa/Nairobi' }, { principal });</code>
     </div>
     <div class="card">
       <h3>Verification and reset</h3>
-      <p><code>createOneTimeTokenService()</code> issues single-use, expiring tokens that are stored only as hashes.</p>
+      <p><code>createOneTimeTokenService()</code> issues single-use, expiring tokens that are stored only as hashes. Pass the exact <code>token</code> to <code>revoke()</code> during failed-send cleanup so a delayed failure cannot revoke a newer replacement link.</p>
     </div>
     <div class="card">
       <h3>Public-key tokens</h3>
@@ -325,11 +326,11 @@ await profiles.update(id, { timezone: 'Africa/Nairobi' }, { principal });</code>
     </div>
     <div class="card">
       <h3>Sessions</h3>
-      <p><code>createSessionService()</code> lists devices and ends one or all. <code>SharedTokenRevocationStore</code> shares that across instances.</p>
+      <p><code>createSessionService()</code> lists devices and ends one or all. <code>SharedTokenRevocationStore</code> shares that across instances. Rotation claims are checked by token ID and kept out of background revocation polling; session and subject revocations are also read directly during rotation.</p>
     </div>
     <div class="card">
       <h3>Organisations</h3>
-      <p><code>createOrganizationService()</code> adds roles per organisation and email-bound invitations.</p>
+      <p><code>createOrganizationService()</code> adds roles per organisation and email-bound invitations. Members other than owners can manage only their own role and roles it inherits.</p>
     </div>
     <div class="card">
       <h3>Audit trail</h3>

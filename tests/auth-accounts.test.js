@@ -440,7 +440,7 @@ test('a background refresh during rotation is not mistaken for reuse', async () 
   await assert.rejects(rotateSharedTokenPair(refreshToken, { secret, revocationStore }), { code: 'AUTH_REFRESH_TOKEN_REUSED' });
 });
 
-test('shared refresh rotation surfaces flush failure and keeps the old token retryable', async () => {
+test('shared refresh rotation persists its claim only once and caches it locally', async () => {
   const store = new InMemoryRecordStore();
   const revocationStore = new SharedTokenRevocationStore({ store });
   const { insert } = store;
@@ -453,10 +453,12 @@ test('shared refresh rotation surfaces flush failure and keeps the old token ret
     return insert.call(store, ...args);
   };
   const { refreshToken } = issueTokenPair({ subject: 'u1', secret });
-  await assert.rejects(
-    rotateSharedTokenPair(refreshToken, { secret, revocationStore }),
-    /down/
-  );
+  const pair = await rotateSharedTokenPair(refreshToken, { secret, revocationStore });
+  assert.ok(pair.accessToken);
+  assert.equal(inserts, 1);
+  assert.equal(revocationStore.isRevoked(verifyToken(refreshToken, { secret })), true);
+  await revocationStore.flush();
+  assert.equal(inserts, 1);
   store.insert = insert;
   await revocationStore.flush();
   await revocationStore.refresh();
@@ -476,10 +478,72 @@ test('shared login throttle counts parallel attempts exactly', async () => {
   assert.equal((await throttles[0].check('ada@example.com')).allowed, false);
   assert.doesNotMatch(JSON.stringify(await store.list({ prefix: 'throttle:' })), /ada@/);
   time = 15 * 60_000;
-  assert.equal((await throttles[0].attempt('ada@example.com')).failures, 1);
-  await throttles[1].recordSuccess('ada@example.com');
+  const attempt = await throttles[0].attempt('ada@example.com');
+  assert.equal(attempt.failures, 1);
+  await throttles[1].recordSuccess('ada@example.com', attempt);
   assert.equal((await throttles[0].check('ada@example.com')).failures, 0);
   assert.throws(() => createSharedLoginThrottle({ store, maxAttempts: 0 }), { code: 'AUTH_INVALID_THROTTLE_CONFIG' });
+});
+
+test('shared throttle success does not clear a newer failure or lockout', async () => {
+  const store = new InMemoryRecordStore();
+  const throttle = createSharedLoginThrottle({ store, maxAttempts: 2 });
+  const successfulAttempt = await throttle.attempt('ada@example.com');
+  const laterAttempt = await throttle.attempt('ada@example.com');
+
+  assert.equal(laterAttempt.allowed, false);
+  assert.equal(await throttle.recordSuccess('ada@example.com', successfulAttempt), false);
+  assert.equal((await throttle.check('ada@example.com')).allowed, false);
+  assert.equal((await throttle.check('ada@example.com')).failures, 2);
+
+  assert.equal(await throttle.recordSuccess('ada@example.com', laterAttempt), true);
+  assert.equal((await throttle.check('ada@example.com')).failures, 0);
+});
+
+test('shared throttle success preserves a concurrent attempt before its conditional delete', async () => {
+  class RacingStore extends InMemoryRecordStore {
+    beforeDelete;
+
+    async delete(key, options) {
+      if (this.beforeDelete && options?.version !== undefined) {
+        const beforeDelete = this.beforeDelete;
+        this.beforeDelete = undefined;
+        await beforeDelete();
+      }
+      return super.delete(key, options);
+    }
+  }
+  const store = new RacingStore();
+  const throttle = createSharedLoginThrottle({ store, maxAttempts: 2 });
+  const attempt = await throttle.attempt('ada@example.com');
+  store.beforeDelete = () => throttle.attempt('ada@example.com');
+
+  assert.equal(await throttle.recordSuccess('ada@example.com', attempt), false);
+  const state = await throttle.check('ada@example.com');
+  assert.equal(state.failures, 2);
+  assert.equal(state.allowed, false);
+});
+
+test('shared throttle rejects stale or missing attempts after expiry, reset, or legacy records', async () => {
+  let time = 0;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const throttle = createSharedLoginThrottle({ store, now, windowMs: 100 });
+  const expired = await throttle.attempt('ada@example.com');
+  time = 100;
+  const current = await throttle.attempt('ada@example.com');
+  assert.equal(await throttle.recordSuccess('ada@example.com', expired), false);
+  assert.equal((await throttle.check('ada@example.com')).failures, 1);
+  await throttle.reset('ada@example.com');
+  await throttle.attempt('ada@example.com');
+  assert.equal(await throttle.recordSuccess('ada@example.com', current), false);
+  assert.equal((await throttle.check('ada@example.com')).failures, 1);
+
+  const [record] = await store.list({ prefix: 'throttle:' });
+  await store.replace(record.key, { failures: 1 }, { version: record.version, expiresAt: record.expiresAt });
+  assert.equal(await throttle.recordSuccess('ada@example.com'), false);
+  assert.equal(await throttle.recordSuccess('ada@example.com', { attemptId: '' }), false);
+  assert.equal((await throttle.check('ada@example.com')).failures, 1);
 });
 
 function organizationSetup() {
@@ -488,7 +552,7 @@ function organizationSetup() {
   const organizations = createOrganizationService({
     store,
     tokens,
-    roles: { owner: ['*'], admin: ['organization:members', 'report:read', 'report:write'], viewer: ['report:read'] }
+    roles: { owner: ['*'], admin: { permissions: ['organization:members', 'report:write'], inherits: ['viewer'] }, viewer: ['report:read'] }
   });
   const join = async (organizationId, actor, subject, role) => {
     const { token } = await organizations.invite({ organizationId, actor, email: `${subject}@example.com`, role });
@@ -584,7 +648,7 @@ test('organisation members cannot grant or touch more than they hold', async () 
   await assert.rejects(organizations.acceptInvitation({ token: pending.token, subject: 'late', verifiedEmail: 'late@example.com' }), { code: 'ORGANIZATION_NOT_FOUND' }, 'a removed inviter cannot let people in');
 });
 
-test('organisation members can delegate only role permissions they hold', async () => {
+test('organisation members can delegate only their own and inherited roles', async () => {
   const store = new InMemoryRecordStore();
   const tokens = createOneTimeTokenService({ store });
   const organizations = createOrganizationService({
@@ -592,10 +656,12 @@ test('organisation members can delegate only role permissions they hold', async 
     tokens,
     roles: {
       owner: ['*'],
-      manager: ['organization:members', 'report:read'],
+      manager: { permissions: ['organization:members', 'report:read'], inherits: ['reader'] },
+      managerAlias: ['report:read', 'organization:members'],
       reader: ['report:read'],
       writer: ['report:write'],
-      finance: []
+      finance: ['report:read'],
+      guest: []
     }
   });
   const { id: organizationId } = await organizations.create({ name: 'Acme', owner: 'owner' });
@@ -606,9 +672,16 @@ test('organisation members can delegate only role permissions they hold', async 
   await invite('owner', 'manager', 'manager');
   await assert.rejects(invite('manager', 'writer', 'writer'), { code: 'AUTH_FORBIDDEN' });
   await invite('manager', 'reader', 'reader');
+  await assert.rejects(invite('manager', 'alias', 'managerAlias'), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'reader', role: 'managerAlias' }), { code: 'AUTH_FORBIDDEN' });
   await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'reader', role: 'writer' }), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(invite('manager', 'guest', 'guest'), { code: 'AUTH_FORBIDDEN' });
   await assert.rejects(invite('manager', 'finance', 'finance'), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'manager', role: 'finance' }), { code: 'AUTH_FORBIDDEN' });
+  await assert.rejects(organizations.setRole({ organizationId, actor: 'manager', subject: 'reader', role: 'finance' }), { code: 'AUTH_FORBIDDEN' });
   assert.equal((await organizations.setRole({ organizationId, actor: 'owner', subject: 'reader', role: 'writer' })).members.find(({ subject }) => subject === 'reader').role, 'writer');
+  assert.equal((await organizations.setRole({ organizationId, actor: 'owner', subject: 'reader', role: 'managerAlias' })).members.find(({ subject }) => subject === 'reader').role, 'managerAlias');
+  await assert.rejects(organizations.removeMember({ organizationId, actor: 'manager', subject: 'reader' }), { code: 'AUTH_FORBIDDEN' });
 });
 
 test('organisation deletion rechecks authorization after a concurrent role change', async () => {

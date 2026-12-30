@@ -41,7 +41,8 @@ examples/          Integration stubs for social, travel, workout, and basa
 - `createAccessPolicy({ 'profile.update': { permissions: ['profile:write'] } })` maps action names to requirements so RBAC is enforced inside services, jobs, and queue consumers, not only on HTTP routes. `ProfileService` and `NotificationService` accept the resulting `policy` (or a plain requirement map) and a `roleRegistry`; callers then pass `{ principal }` per call. Actions without requirements stay open; a missing principal fails with `AUTH_PRINCIPAL_REQUIRED` unless `requirePrincipal: false`.
 - Exposes an `AccountStore` interface plus an `InMemoryAccountStore` default; `insert()` atomically enforces unique IDs and case-insensitive emails, and `updatePasswordHash()` is a compare-and-set that changes only the hash. `MongoAccountStore` (in `storage`) provides both operations, with uniqueness backed by indexes created by `ensureIndexes()`.
 - `hashPassword(password)`, `verifyPassword(password, hash)`, and `needsRehash(hash)` store passwords as salted scrypt hashes in PHC format (`$scrypt$ln=17,r=8,p=1$<salt>$<hash>`), using Node's built-in `crypto`. Defaults follow OWASP (N=2^17, r=8, p=1): each hash uses about 128 MiB of memory and runs on the libuv threadpool (about 0.3 s in local measurements). Override with `{ cost, blockSize, parallelization }`. Passwords are NFKC-normalized and limited to 1,024 characters, and comparison is constant-time. Pass `undefined` as the hash for unknown accounts: `verifyPassword()` still runs scrypt at the target settings before returning `false`, and a wrong password checked against a hash with cheaper settings gets extra scrypt work to match, so failed checks take about the same time whether or not the account exists. Raise the cost over time but do not lower it: hashes stored with costlier settings than the target are not padded. Hashes record their own settings, so older hashes keep verifying after the defaults change; call `needsRehash()` after a successful login to upgrade them. Malformed stored hashes fail with `AUTH_INVALID_PASSWORD_HASH` (500), and `passwordHash` fields are redacted from logs.
-- `createLoginThrottle({ maxAttempts, windowMs, lockoutMs, maxEntries })` slows password guessing: `recordFailure(key)` counts failures per caller-chosen key (account, IP, or both), `assertAllowed(key)` throws `AUTH_LOGIN_LOCKED` (429, `details.retryAfterSeconds`) while a key is locked out, and `recordSuccess(key)` clears it. Call `recordFailure()` before awaiting the password check, not after; otherwise concurrent guesses all pass `assertAllowed()` before any failure is counted. It is synchronous, in-process, and memory-bounded; scaled-out deployments that need a shared view should provide a shared implementation of the same methods.
+- `createLoginThrottle({ maxAttempts, windowMs, lockoutMs, maxEntries })` slows password guessing: `recordFailure(key)` counts failures per caller-chosen key (account, IP, or both), `assertAllowed(key)` throws `AUTH_LOGIN_LOCKED` (429, `details.retryAfterSeconds`) while a key is locked out, and `recordSuccess(key)` clears it. Call `recordFailure()` before awaiting the password check, not after; otherwise concurrent guesses all pass `assertAllowed()` before any failure is counted. It is synchronous, in-process, and memory-bounded; scaled-out deployments should use `createSharedLoginThrottle()`.
+- `createSharedLoginThrottle({ store })` uses a shared `RecordStore`; keep the result of `await throttle.attempt(key)` and pass it to `await throttle.recordSuccess(key, attempt)` only after a matching password. Success clears the count only if no newer attempt has replaced it, so a slow successful login cannot erase later failures or a lockout.
 
 ### Profile
 
@@ -435,12 +436,16 @@ await revocationStore.refresh(); // load before serving traffic
 revocationStore.start();         // then poll in the background (5 s by default)
 
 const throttle = createSharedLoginThrottle({ store });
-await throttle.attempt(`account:${email}`); // counts first, throws while locked
+const attempt = await throttle.attempt(`account:${email}`); // counts first, throws while locked
+// After verifying the password successfully:
+await throttle.recordSuccess(`account:${email}`, attempt);
 
 const scheduler = new RecordNotificationScheduler({ store });
 ```
 
 `isRevoked()` stays synchronous, so another instance can accept a revoked access token until its next poll, and for longer while the database is down. Alert on `revocationStore.lastRefreshedAt`. Rotate refresh tokens with `await rotateSharedTokenPair()`, which allows one use across all instances. `retentionSeconds` (90 days) must be at least your longest refresh-token lifetime. Set `clockToleranceSeconds` on the revocation store to at least the largest verification tolerance used by the deployment.
+
+Rotation claims are stored separately from explicit revocations and are read by token ID, alongside the session and subject revocations, during rotation. Background polling reconciles only explicit revocations, not the retained history of rotations. A successful claim is already durable and is cached locally without a second write. Existing claims in the old revocation group remain readable and are still polled until they expire; upgraded instances should all use `rotateSharedTokenPair()` for reuse protection.
 
 ### Let other services verify tokens without the secret
 
@@ -466,6 +471,8 @@ const { subject } = await oneTimeTokens.consume({ purpose: ONE_TIME_TOKEN_PURPOS
 ```
 
 Tokens are single-use, expire, are stored only as hashes, and a new one replaces the previous one for the same purpose and subject. Put the address in `data` when verifying an email, so the link proves only that address. End the user's sessions after a reset. When the token should be spent only if the follow-up work succeeds, use `redeem()`, as organisation invitations do.
+
+When revoking a token after a failed send, include that token in `revoke({ purpose, subject, token })`. This prevents a delayed failure from revoking a newer replacement link; omitting `token` still revokes the subject's current token.
 
 When upgrading from an earlier implementation of one-time tokens, outstanding links must be reissued. Update all instances together so older instances do not issue links using the previous storage format.
 
@@ -538,6 +545,8 @@ authorize(member, { permissions: ['doc:write'] });
 ```
 
 `principalFor()` replaces the global roles and permissions with those of the organisation. Roles are named `org:<role>`. The `org:` namespace is reserved: global role registries may neither define nor inherit those role names, and global role expansion ignores scoped roles. Permissions such as `*` are not renamed: use this principal only for things the organisation owns, not for `ProfileService` or other global services. People outside the organisation get a 404.
+
+Members with `organization:members` can invite, change or remove only their own role and roles it inherits, for example `manager: { permissions: ['organization:members'], inherits: ['editor'] }`. Holding the same permissions is not enough, because `org:<role>` names can authorize on their own. Owners are exempt from this role rule.
 
 ### Record who did what
 

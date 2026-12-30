@@ -151,12 +151,12 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
     // Returns tokens, or a short-lived challenge when a second factor is set up.
     signIn: async ({ email, password, device }) => {
       const key = `account:${String(email).toLowerCase()}`;
-      await throttle.attempt(key);
+      const attempt = await throttle.attempt(key);
       const account = await accountStore.findByEmail(email);
       if (!(await verifyPassword(password, account?.passwordHash, passwordOptions))) {
         throw createError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect', { status: 401 });
       }
-      await throttle.recordSuccess(key);
+      await throttle.recordSuccess(key, attempt);
       if (!account.emailVerified) {
         throw createError('AUTH_EMAIL_NOT_VERIFIED', 'Confirm your email address first', { status: 403 });
       }
@@ -203,7 +203,7 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
         try {
           await sendSecurityEmail(account, 'Reset your password', `${appUrl}/reset#${token}`);
         } catch (error) {
-          await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id });
+          await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: account.id, token });
           throw error;
         }
       }

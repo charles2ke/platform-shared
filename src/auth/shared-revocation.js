@@ -5,6 +5,7 @@ import { rotateTokenPair, verifyToken } from './jwt.js';
 import { InMemoryTokenRevocationStore } from './revocation.js';
 
 const GROUP = 'revocation';
+const CLAIM_GROUP = 'revocation:claims';
 
 /**
  * Revocation shared by every instance of an app. `isRevoked()` stays
@@ -23,6 +24,8 @@ const GROUP = 'revocation';
  * Rotation reads the canonical records for the presented token directly;
  * it does not refresh the rest of the cache. Record-store reads must observe
  * completed revocation writes, and writers must use this store's key format.
+ * Rotation claims use a separate group: they are checked by token ID during
+ * rotation rather than pulled into every instance's access-token cache.
  */
 export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
   #store;
@@ -82,9 +85,9 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     return `revocation:token:${hashKey(tokenId)}`;
   }
 
-  #insertToken(payload) {
+  #insertToken(payload, group = GROUP) {
     const expiresAt = typeof payload.exp === 'number' ? Math.max(payload.exp * 1000 + this.#overlapMs, this.#now() + this.#overlapMs) : undefined;
-    return this.#store.insert(this.#tokenKey(payload.jti), { type: 'token', id: payload.jti, exp: payload.exp }, this.#options(expiresAt));
+    return this.#store.insert(this.#tokenKey(payload.jti), { type: 'token', id: payload.jti, exp: payload.exp }, { ...this.#options(expiresAt), group });
   }
 
   /** @param {any} payload */
@@ -130,7 +133,11 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     if (typeof payload?.jti !== 'string' || payload.jti.length === 0) {
       throw createError('AUTH_TOKEN_NOT_REVOCABLE', 'Token payload must include a jti claim to be revoked', { status: 400 });
     }
-    return this.#insertToken(payload);
+    const claimed = await this.#insertToken(payload, CLAIM_GROUP);
+    if (claimed) {
+      super.revokeToken(payload);
+    }
+    return claimed;
   }
 
   /**
@@ -264,7 +271,8 @@ export async function rotateSharedTokenPair(refreshToken, options) {
       .../** @type {any} */ (options),
       revocationStore: {
         isRevoked: (candidate) => !claimed || revocationStore.isRevoked({ ...candidate, jti: undefined }),
-        revokeToken: (candidate) => revocationStore.revokeToken(candidate),
+        // The atomic claim already persisted and cached this token.
+        revokeToken: () => payload.jti,
         revokeSession: (sessionId, sessionOptions) => revocationStore.revokeSession(sessionId, sessionOptions),
         revokeSubject: (subject, subjectOptions) => revocationStore.revokeSubject(subject, subjectOptions)
       }

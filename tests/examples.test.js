@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
-import { createJwtKeyring, createLoginThrottle, createRemoteJwks, decodeToken, hashPassword, InMemoryAccountStore, totpCode, verifyToken } from '../src/auth/index.js';
+import { createJwtKeyring, createLoginThrottle, createRemoteJwks, decodeToken, hashPassword, InMemoryAccountStore, totpCode, verifyPassword, verifyToken } from '../src/auth/index.js';
 import { CHANNELS, DELIVERY_STATUS, MockChannelAdapter } from '../src/notifications/index.js';
 import { createBasaIntegration } from '../examples/basa.js';
 import { createSecureAccounts } from '../examples/secure-accounts.js';
@@ -413,6 +413,39 @@ test('secure accounts security email delivery failures are surfaced and reset li
     app.register({ id: 'u-email-fail', email: 'email-fail@example.com', password: 'old password' }),
     { code: 'NOTIFICATION_DELIVERY_FAILED', status: 502 }
   );
+});
+
+test('a failed older reset email does not revoke a newer reset link', async () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwtKeyring = createJwtKeyring({ keys: [{ id: 'k1', privateKey }] });
+  let releaseFirstFailure;
+  let signalFirstSend;
+  const firstSendStarted = new Promise((resolve) => { signalFirstSend = resolve; });
+  const failFirstSend = new Promise((resolve) => { releaseFirstFailure = resolve; });
+  const email = new MockChannelAdapter({ channel: CHANNELS.EMAIL });
+  const send = email.send.bind(email);
+  let resetSends = 0;
+  email.send = async (message) => {
+    if (message.subject === 'Reset your password' && resetSends++ === 0) {
+      signalFirstSend();
+      await failFirstSend;
+      throw new Error('email provider failed');
+    }
+    return send(message);
+  };
+  const accountStore = new InMemoryAccountStore();
+  const app = createSecureAccounts({ jwtKeyring, encryptionKey: jwtSecret, adapters: { email }, accountStore, passwordOptions: { cost: 2 ** 10 } });
+  await app.register({ id: 'u-reset-send-race', email: 'reset-race@example.com', password: 'old password' });
+
+  const firstRequest = app.requestPasswordReset('reset-race@example.com');
+  await firstSendStarted;
+  await app.requestPasswordReset('reset-race@example.com');
+  const newerToken = email.deliveries.at(-1).message.body.split('#')[1];
+  releaseFirstFailure();
+  await assert.rejects(firstRequest, { code: 'NOTIFICATION_DELIVERY_FAILED', status: 502 });
+
+  await app.resetPassword({ token: newerToken, password: 'new password' });
+  assert.equal(await verifyPassword('new password', (await accountStore.findById('u-reset-send-race')).passwordHash, { cost: 2 ** 10 }), true);
 });
 
 test('secure accounts email verification CAS does not overwrite a concurrent password change', async () => {

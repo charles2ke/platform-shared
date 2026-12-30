@@ -10,9 +10,8 @@ import { createError } from '../shared/errors.js';
  * contract. Memory is bounded by `maxEntries`: when full, an expired or the
  * oldest unlocked key is evicted before any locked key. When all entries are
  * locked, new keys are not tracked, so flooding cannot lift existing lockouts.
- * Scaled-out deployments that need a shared view should wrap a
- * shared store with the same `check()`/`recordFailure()`/`recordSuccess()`
- * methods.
+ * Scaled-out deployments that need a shared view should use
+ * `createSharedLoginThrottle()`.
  */
 export function createLoginThrottle({
   maxAttempts = 5,

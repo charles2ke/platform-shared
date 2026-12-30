@@ -20,8 +20,9 @@ export const ORGANIZATION_PERMISSION = Object.freeze({
  * Organisations (tenants) with one role per member and emailed invitations.
  *
  * `roles` is a role registry definition for use inside organisations and is
- * separate from global roles. Members can only hand out, change or remove roles
- * whose permissions they hold themselves, and the last owner cannot leave.
+ * separate from global roles. Members other than owners can only hand out,
+ * change or remove their own role and roles it inherits, and the last owner
+ * cannot leave.
  * Members live in one versioned record, so these rules hold under concurrency.
  *
  * Methods taking `actor` authorise that member. Your code still has to use
@@ -53,14 +54,15 @@ export function createOrganizationService({ store, roles, tokens, ownerRole = 'o
     }
   }
 
-  /** The actor needs `permission` and everything granted by each given role. */
+  /** The actor needs `permission` and, unless an owner, each given role itself or by inheritance. */
   function assertMay(organization, actor, permission, affectedRoles = []) {
     const member = memberOf(organization, actor);
     if (!member) {
       // Outsiders cannot tell an organisation they do not belong to from none.
       throw notFound();
     }
-    if (member.role !== ownerRole && affectedRoles.some((role) => permissionsOf(role).length === 0)) {
+    const heldRoles = registry.rolesFor?.([member.role]) ?? [member.role];
+    if (member.role !== ownerRole && !affectedRoles.every((role) => heldRoles.includes(role))) {
       throw forbidden();
     }
     const holder = { permissions: permissionsOf(member.role) };

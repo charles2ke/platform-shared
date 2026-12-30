@@ -30,7 +30,7 @@ Everything new is opt-in. Existing exports, tokens and stored data keep working.
    | Replace | With | Code change |
    | --- | --- | --- |
    | `InMemoryTokenRevocationStore` | `SharedTokenRevocationStore` | Call `await store.refresh()` and `store.start()` at startup; rotate with `await rotateSharedTokenPair()`. |
-   | `createLoginThrottle()` | `createSharedLoginThrottle()` | `await throttle.attempt(key)` replaces `assertAllowed()` + `recordFailure()`. |
+   | `createLoginThrottle()` | `createSharedLoginThrottle()` | Capture `const attempt = await throttle.attempt(key)` instead of `assertAllowed()` + `recordFailure()`, then pass it to `await throttle.recordSuccess(key, attempt)` on success. A stale success leaves the entire newer count intact, including earlier attempts. Update all callers and instances together; older key-only success calls can erase newer failures. |
    | `InMemoryNotificationScheduler` | `RecordNotificationScheduler` | None. Drain the old queue first. |
 
    Revocations and lockouts held in memory are not copied over, so deploy with a restart and expect old revocations to be forgotten, as with any restart today.

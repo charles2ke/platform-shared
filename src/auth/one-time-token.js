@@ -55,9 +55,17 @@ export function createOneTimeTokenService({ store, ttlSeconds = {}, audit, now =
     return typeof token === 'string' && token.length > 0 && token.length <= 256 ? token : 'malformed';
   }
 
-  /** Invalidates every outstanding token of a subject for one purpose. @param {{purpose: string, subject: string}} input @returns {Promise<number>} */
-  async function revoke({ purpose, subject }) {
-    const current = await store.take(currentFor(purpose, subject));
+  /** Invalidates outstanding tokens, optionally only when the supplied token is still current. @param {{purpose: string, subject: string, token?: string}} input @returns {Promise<number>} */
+  async function revoke({ purpose, subject, token }) {
+    const key = currentFor(purpose, subject);
+    if (token !== undefined) {
+      const current = await store.get(key);
+      if (!current || current.value.tokenKey !== keyFor(purpose, assertToken(token))) {
+        return 0;
+      }
+      return Number(Boolean(await store.delete(key, { version: current.version }) && !current.value.claimed));
+    }
+    const current = await store.take(key);
     // A claimed token is already being used, so this cannot stop that use.
     return Number(Boolean(current && !current.value.claimed));
   }

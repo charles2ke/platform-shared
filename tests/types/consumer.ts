@@ -142,7 +142,9 @@ export async function smoke(): Promise<void> {
   const { refreshToken } = issueTokenPair({ subject: 'user-1', keyring: signing, claims });
   await rotateSharedTokenPair(refreshToken, { keyring: signing, revocationStore: shared });
   createAuthGuard({ keyring: remote, revocationStore: shared, audit })({ headers: {} }, { amr: ['mfa'], maxAuthAgeSeconds: 300 });
-  await createSharedLoginThrottle({ store }).attempt('account:a');
+  const sharedThrottle = createSharedLoginThrottle({ store });
+  const throttleAttempt = await sharedThrottle.attempt('account:a');
+  await sharedThrottle.recordSuccess('account:a', throttleAttempt);
   const oneTimeTokens = createOneTimeTokenService({ store, audit });
   await oneTimeTokens.issue({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject: 'user-1' });
   const { recoveryCodes } = await createTotpService({ store, encryptionKey: secret, issuer: 'App' }).confirmEnrolment({ subject: 'user-1', code: '123456' });

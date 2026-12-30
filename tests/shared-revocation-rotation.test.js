@@ -70,3 +70,45 @@ test('lookup failures fail closed before claiming and parallel rotation still ha
   assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
   assert.equal(results.find((result) => result.status === 'rejected').reason.code, 'AUTH_REFRESH_TOKEN_REUSED');
 });
+
+test('polling excludes rotation claims but still reconciles explicit revocations', async () => {
+  const store = new InMemoryRecordStore();
+  const writer = new SharedTokenRevocationStore({ store });
+  const reader = new SharedTokenRevocationStore({ store });
+  for (let index = 0; index < 1_105; index += 1) {
+    await writer.claimToken({ jti: `rotated-${index}` });
+  }
+  writer.revokeToken({ jti: 'explicit' });
+  writer.revokeSession('ended');
+  writer.revokeSubject('blocked');
+  await writer.flush();
+  const list = store.list.bind(store);
+  let scanned = 0;
+  store.list = async (query) => {
+    assert.equal(query.group, 'revocation');
+    const records = await list(query);
+    scanned += records.length;
+    return records;
+  };
+  await reader.refresh();
+  assert.equal(scanned, 3);
+  assert.equal(reader.isRevoked({ jti: 'explicit' }), true);
+  assert.equal(reader.isRevoked({ sid: 'ended' }), true);
+  assert.equal(reader.isRevoked({ sub: 'blocked', iat: 0 }), true);
+  assert.equal(reader.isRevoked({ jti: 'rotated-0' }), false);
+  await reader.refreshToken({ jti: 'rotated-0' });
+  assert.equal(reader.isRevoked({ jti: 'rotated-0' }), true);
+});
+
+test('claim write failures fail closed without caching an unpersisted token', async () => {
+  const store = new InMemoryRecordStore();
+  const revocationStore = new SharedTokenRevocationStore({ store });
+  const insert = store.insert.bind(store);
+  store.insert = async () => { throw new Error('claim failed'); };
+  const pair = issueTokenPair({ subject: 'user', secret });
+  const payload = verifyToken(pair.refreshToken, { secret });
+  await assert.rejects(rotateSharedTokenPair(pair.refreshToken, { secret, revocationStore }), /claim failed/);
+  assert.equal(revocationStore.isRevoked(payload), false);
+  store.insert = insert;
+  assert.ok((await rotateSharedTokenPair(pair.refreshToken, { secret, revocationStore })).accessToken);
+});
