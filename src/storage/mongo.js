@@ -214,6 +214,7 @@ export class MongoProfileStore extends ProfileStore {
 export class MongoAccountStore extends AccountStore {
   #collection;
   #policy;
+  #passwordResetPolicy;
 
   /**
    * @param {{collection?: MongoCollectionLike|any, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, timeoutMs?: number, retry?: object, breaker?: object}} [options]
@@ -234,6 +235,9 @@ export class MongoAccountStore extends AccountStore {
       },
       breaker,
       logger
+    });
+    this.#passwordResetPolicy = createPolicy('mongo:accounts:password-reset', {
+      timeoutMs, retry: { ...retry, retries: 0 }, breaker, logger
     });
   }
 
@@ -298,10 +302,13 @@ export class MongoAccountStore extends AccountStore {
   async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
     assertSafeId(id);
     if (typeof expectedEmail !== 'string' || typeof expectedHash !== 'string') return false;
-    const result = await this.#policy.execute(() => this.#collection.updateOne(
+    const result = await this.#passwordResetPolicy.execute(() => this.#collection.updateOne(
       { id, email: expectedEmail, passwordHash: expectedHash },
       { $set: { passwordHash, updatedAt: new Date().toISOString() } }
     ));
+    if (result?.acknowledged === false || (result?.matchedCount !== 0 && result?.matchedCount !== 1)) {
+      throw createError('AUTH_PASSWORD_RESET_UNCONFIRMED', 'Password update could not be confirmed', { status: 503 });
+    }
     return result.matchedCount === 1;
   }
 

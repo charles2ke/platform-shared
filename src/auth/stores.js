@@ -24,7 +24,7 @@ export class AccountStore {
     return notImplemented('updatePasswordHash');
   }
 
-  /** @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  /** Returns false only for a confirmed mismatch; throws if the write outcome is uncertain. @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
   async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
     return notImplemented('updatePasswordHashForEmail');
   }

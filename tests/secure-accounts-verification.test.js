@@ -101,3 +101,85 @@ test('account store email-and-hash compare-and-set preserves unrelated fields', 
     assert.deepEqual(account.roles, ['member']);
   }
 });
+
+test('Mongo password reset CAS does not retry and rejects unconfirmed writes', async () => {
+  for (const outcome of ['committed', 'failed', 'unacknowledged']) {
+    let document = { id: 'user', email: 'old@example.com', passwordHash: 'old' };
+    let calls = 0;
+    const collection = {
+      async findOne() { return document; },
+      async insertOne() {},
+      async replaceOne() {},
+      async updateOne(_filter, update) {
+        calls += 1;
+        if (outcome !== 'failed') document = { ...document, ...update.$set };
+        if (outcome === 'unacknowledged') return { acknowledged: false };
+        throw new Error('connection lost');
+      }
+    };
+    const store = new MongoAccountStore({ collection, retry: { retries: 5, shouldRetry: () => true, sleep: async () => {} } });
+    await assert.rejects(store.updatePasswordHashForEmail('user', 'old@example.com', 'old', 'new'),
+      outcome === 'unacknowledged' ? { code: 'AUTH_PASSWORD_RESET_UNCONFIRMED' } : /connection lost/);
+    assert.equal(calls, 1);
+    assert.equal(document.passwordHash, outcome === 'failed' ? 'old' : 'new');
+  }
+});
+
+test('an uncertain password reset revokes sessions and does not restore the grant', async () => {
+  for (const committed of [false, true]) {
+    class UncertainStore extends InMemoryAccountStore {
+      async updatePasswordHashForEmail(...args) {
+        if (committed) await super.updatePasswordHashForEmail(...args);
+        throw new Error('connection lost');
+      }
+    }
+    const ctx = setup(new UncertainStore());
+    await register(ctx);
+    const tokens = await ctx.app.signIn({ email: 'old@example.com', password: 'old password' });
+    await ctx.app.requestPasswordReset('old@example.com');
+    const token = ctx.link();
+    await assert.rejects(ctx.app.resetPassword({ token, password: 'new password' }), /connection lost/);
+    const request = { headers: { authorization: 'Bearer ' + tokens.accessToken } };
+    assert.throws(() => ctx.app.requireMember(request), { code: 'AUTH_TOKEN_REVOKED' });
+    assert.deepEqual(await ctx.app.sessions.list('user'), []);
+    assert.equal(await verifyPassword('new password', (await ctx.accountStore.findById('user')).passwordHash, passwordOptions), committed);
+    await assert.rejects(ctx.app.resetPassword({ token, password: 'new password' }), { code: 'AUTH_INVALID_ONE_TIME_TOKEN' });
+  }
+});
+
+test('Mongo reset revokes sessions after a lost acknowledgement or timeout', async () => {
+  for (const outcome of ['lost', 'timeout']) {
+    let document;
+    let passwordWrites = 0;
+    const collection = {
+      async insertOne(value) { document = { ...value }; },
+      async replaceOne() { throw new Error('unexpected replacement'); },
+      async findOne(filter) {
+        return document && Object.entries(filter).every(([key, value]) => document[key] === value)
+          ? { ...document } : null;
+      },
+      async updateOne(filter, update) {
+        if (!document || !Object.entries(filter).every(([key, value]) => document[key] === value)) return { matchedCount: 0 };
+        Object.assign(document, update.$set);
+        if ('passwordHash' in filter) {
+          passwordWrites += 1;
+          if (outcome === 'timeout') await new Promise((resolve) => setTimeout(resolve, 30));
+          else throw new Error('acknowledgement lost');
+        }
+        return { matchedCount: 1 };
+      }
+    };
+    const accountStore = new MongoAccountStore({ collection, timeoutMs: 10, retry: { retries: 3, sleep: async () => {} } });
+    const ctx = setup(accountStore);
+    await register(ctx);
+    const { accessToken } = await ctx.app.signIn({ email: 'old@example.com', password: 'old password' });
+    await ctx.app.requestPasswordReset('old@example.com');
+    const token = ctx.link();
+    await assert.rejects(ctx.app.resetPassword({ token, password: 'new password' }),
+      outcome === 'timeout' ? { code: 'OPERATION_TIMEOUT' } : /acknowledgement lost/);
+    assert.equal(passwordWrites, 1);
+    assert.equal(await verifyPassword('new password', document.passwordHash, passwordOptions), true);
+    assert.throws(() => ctx.app.requireMember({ headers: { authorization: 'Bearer ' + accessToken } }), { code: 'AUTH_TOKEN_REVOKED' });
+    assert.deepEqual(await ctx.app.sessions.list('user'), []);
+  }
+});

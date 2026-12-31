@@ -19,7 +19,8 @@ const ROLES = createRoleRegistry({ member: ['profile:read'] });
  * replacing an account could overwrite a concurrent password or profile update.
  * Password resets also require `updatePasswordHashForEmail(id, expectedEmail,
  * expectedHash, passwordHash)`, atomically changing only the hash when both
- * the original email and hash still match.
+ * the original email and hash still match. It must return false only for a
+ * confirmed mismatch and throw if the write outcome is uncertain.
  *
  * @param {{jwtKeyring: import('../src/auth/jwt.js').JwtKeyring, encryptionKey: string, adapters: Record<string, any>, store?: import('../src/shared/record-store.js').RecordStore, accountStore?: import('../src/auth/stores.js').AccountStore, audit?: import('../src/shared/audit.js').AuditSinkLike, passwordOptions?: import('../src/auth/password.js').PasswordHashOptions, clockToleranceSeconds?: number, appUrl?: string, now?: () => number}} options
  *
@@ -238,7 +239,14 @@ export function createSecureAccounts({ jwtKeyring, encryptionKey, adapters, stor
           throw createError('AUTH_PASSWORD_RESET_STALE', 'The account changed after this reset link was issued', { status: 409 });
         }
         const passwordHash = await hashPassword(password, passwordOptions);
-        if (!(await accountStore.updatePasswordHashForEmail(subject, data.email, data.passwordHash, passwordHash))) {
+        let updated;
+        try {
+          updated = await accountStore.updatePasswordHashForEmail(subject, data.email, data.passwordHash, passwordHash);
+        } catch (error) {
+          await sessions.revokeAll({ subject });
+          throw error;
+        }
+        if (!updated) {
           throw createError('AUTH_PASSWORD_RESET_CONFLICT', 'The account changed while the reset was being processed', { status: 409 });
         }
         await oneTimeTokens.revoke({ purpose: ONE_TIME_TOKEN_PURPOSE.PASSWORD_RESET, subject });
