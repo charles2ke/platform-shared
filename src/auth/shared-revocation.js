@@ -34,10 +34,16 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
   #retentionMs;
   #overlapMs;
   #now;
+  /** @type {Map<string, number|undefined>} */
+  #sessions = new Map();
+  /** @type {Map<string, Map<number, number|undefined>>} */
+  #subjects = new Map();
   /** @type {Map<string, () => Promise<unknown>>} Writes not yet confirmed. */
   #unsaved = new Map();
   /** @type {Map<string, {write: () => Promise<unknown>, promise: Promise<unknown>}>} */
   #inFlightWrites = new Map();
+  /** @type {Map<string, number>} */
+  #activeWrites = new Map();
   /** @type {Promise<void>|undefined} */
   #refreshing;
   /** @type {Promise<void>|undefined} */
@@ -136,41 +142,93 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
 
   /** @param {string} sessionId @param {{expiresAt?: number}} [options] */
   revokeSession(sessionId, options) {
-    super.revokeSession(sessionId);
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      throw createError('AUTH_SESSION_NOT_REVOCABLE', 'A session id is required to revoke a session', { status: 400 });
+    }
     const key = `revocation:session:${hashKey(sessionId)}`;
+    this.#cache({ value: { type: 'session', id: sessionId }, expiresAt: this.#now() + this.#retentionMs + this.#overlapMs });
     // A later rotation may outlive the caller's expiresAt.
-    this.#save(key, () => updateRecord(this.#store, key, (record) => {
-      const expiresAt = this.#now() + this.#retentionMs + this.#overlapMs;
-      if (record && (record.expiresAt === undefined || record.expiresAt >= expiresAt)) return undefined;
-      return { value: { type: 'session', id: sessionId }, ...this.#options(expiresAt) };
-    }));
+    this.#save(key, async () => {
+      let cached;
+      await updateRecord(this.#store, key, (record) => {
+        const expiresAt = this.#now() + this.#retentionMs + this.#overlapMs;
+        cached = record && (record.expiresAt === undefined || record.expiresAt >= expiresAt)
+          ? record : { value: { type: 'session', id: sessionId }, ...this.#options(expiresAt) };
+        return cached === record ? undefined : cached;
+      });
+      this.#cache(cached);
+    });
     return sessionId;
   }
 
   /** @param {string} subject @param {{issuedBefore?: Date|string|number}} [options] */
-  revokeSubject(subject, options) {
-    const cutoff = super.revokeSubject(subject, options);
+  revokeSubject(subject, { issuedBefore = new Date() } = {}) {
+    if (typeof subject !== 'string' || subject.length === 0) {
+      throw createError('AUTH_MISSING_SUBJECT', 'Token subject is required', { status: 400 });
+    }
+    const time = new Date(issuedBefore).getTime();
+    if (Number.isNaN(time)) {
+      throw createError('AUTH_INVALID_REVOCATION_TIME', 'Revocation time must be a valid date value', { status: 400 });
+    }
+    const cutoff = Math.floor(time / 1000);
     const key = `revocation:subject:${hashKey(subject)}`;
+    this.#cache({ value: { type: 'subject', id: subject, cutoff }, expiresAt: Math.max(this.#now(), cutoff * 1000) + this.#retentionMs + this.#overlapMs });
     // One slot per cutoff, so a queued later cutoff is never replaced by an earlier one.
-    this.#save(`${key}:${cutoff}`, () => updateRecord(this.#store, key, (record) => {
-      const latestCutoff = Math.max(record?.value.cutoff ?? cutoff, cutoff);
-      const expiresAt = Math.max(this.#now(), latestCutoff * 1000) + this.#retentionMs + this.#overlapMs;
-      if (record && record.value.cutoff >= cutoff
-        && (record.expiresAt === undefined || record.expiresAt >= expiresAt)) return undefined;
-      return {
-        value: { type: 'subject', id: subject, cutoff: latestCutoff },
-        group: GROUP,
-        order: this.#now(),
-        expiresAt: record && record.expiresAt === undefined ? undefined : Math.max(record?.expiresAt ?? 0, expiresAt)
-      };
-    }));
+    this.#save(`${key}:${cutoff}`, async () => {
+      let cached;
+      await updateRecord(this.#store, key, (record) => {
+        const latestCutoff = Math.max(record?.value.cutoff ?? cutoff, cutoff);
+        const expiresAt = Math.max(this.#now(), latestCutoff * 1000) + this.#retentionMs + this.#overlapMs;
+        cached = record && record.value.cutoff >= cutoff
+          && (record.expiresAt === undefined || record.expiresAt >= expiresAt) ? record : {
+            value: { type: 'subject', id: subject, cutoff: latestCutoff },
+            group: GROUP,
+            order: this.#now(),
+            expiresAt: record && record.expiresAt === undefined ? undefined : Math.max(record?.expiresAt ?? 0, expiresAt)
+          };
+        return cached === record ? undefined : cached;
+      });
+      this.#cache(cached);
+    });
     return cutoff;
+  }
+
+  isRevoked(payload) {
+    if (super.isRevoked(payload)) return true;
+    if (!payload || typeof payload !== 'object') return false;
+    if (typeof payload.sid === 'string' && this.#sessions.has(payload.sid)) return true;
+    const cutoffs = this.#subjects.get(payload.sub);
+    if (typeof payload.iat === 'number' && cutoffs) {
+      for (const cutoff of cutoffs.keys()) {
+        if (payload.iat <= cutoff) return true;
+      }
+    }
+    return false;
   }
 
   /** Keeps revoked tokens cached until their verifier clock tolerance has elapsed. */
   prune(now = new Date()) {
     const time = now instanceof Date ? now.getTime() : new Date(now).getTime();
-    return super.prune(new Date(time - this.#overlapMs));
+    let pruned = super.prune(new Date(time - this.#overlapMs));
+    const pending = new Set([...this.#unsaved.keys(), ...this.#activeWrites.keys()]
+      .map((key) => key.startsWith('revocation:subject:') ? key.slice(0, key.lastIndexOf(':')) : key));
+    for (const [id, expiresAt] of this.#sessions) {
+      if (expiresAt !== undefined && expiresAt <= time && !pending.has(`revocation:session:${hashKey(id)}`)) {
+        this.#sessions.delete(id);
+        pruned += 1;
+      }
+    }
+    for (const [id, cutoffs] of this.#subjects) {
+      if (pending.has(`revocation:subject:${hashKey(id)}`)) continue;
+      for (const [cutoff, expiresAt] of cutoffs) {
+        if (expiresAt !== undefined && expiresAt <= time) {
+          cutoffs.delete(cutoff);
+          pruned += 1;
+        }
+      }
+      if (cutoffs.size === 0) this.#subjects.delete(id);
+    }
+    return pruned;
   }
 
   /**
@@ -204,7 +262,7 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     if (typeof payload?.sub === 'string' && payload.sub.length > 0) keys.push(`revocation:subject:${hashKey(payload.sub)}`);
     const records = await Promise.all(keys.map((key) => this.#store.get(key)));
     for (const record of records) {
-      if (record) this.#cache(record.value);
+      if (record) this.#cache(record);
     }
   }
 
@@ -216,12 +274,16 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
         return inFlight.promise;
       }
 
+      this.#activeWrites.set(key, (this.#activeWrites.get(key) ?? 0) + 1);
       const promise = Promise.resolve().then(write).then(() => {
         if (this.#unsaved.get(key) === write) {
           this.#unsaved.delete(key);
         }
       });
       const tracked = promise.finally(() => {
+        const remaining = this.#activeWrites.get(key) - 1;
+        if (remaining === 0) this.#activeWrites.delete(key);
+        else this.#activeWrites.set(key, remaining);
         if (this.#inFlightWrites.get(key)?.promise === tracked) {
           this.#inFlightWrites.delete(key);
         }
@@ -256,19 +318,25 @@ export class SharedTokenRevocationStore extends InMemoryTokenRevocationStore {
     const startedAt = this.#now();
     // Reconcile the full retained set: an entry inserted behind a paging
     // cursor while a pull is in progress must still be found on a later pull.
-    for await (const { value } of iterateRecords(this.#store, { group: GROUP, limit: 1_000 })) {
-      this.#cache(value);
+    for await (const record of iterateRecords(this.#store, { group: GROUP, limit: 1_000 })) {
+      this.#cache(record);
     }
     this.#refreshedAt = startedAt;
   }
 
-  #cache(value) {
+  #cache({ value, expiresAt }) {
     if (value.type === 'token') {
       super.revokeToken({ jti: value.id, exp: value.exp });
     } else if (value.type === 'session') {
-      super.revokeSession(value.id);
+      const existing = this.#sessions.get(value.id);
+      this.#sessions.set(value.id, this.#sessions.has(value.id) && (existing === undefined || expiresAt === undefined)
+        ? undefined : expiresAt === undefined ? undefined : Math.max(existing ?? expiresAt, expiresAt));
     } else {
-      super.revokeSubject(value.id, { issuedBefore: value.cutoff * 1000 });
+      let cutoffs = this.#subjects.get(value.id);
+      if (!cutoffs) this.#subjects.set(value.id, cutoffs = new Map());
+      const existing = cutoffs.get(value.cutoff);
+      cutoffs.set(value.cutoff, cutoffs.has(value.cutoff) && (existing === undefined || expiresAt === undefined)
+        ? undefined : expiresAt === undefined ? undefined : Math.max(existing ?? expiresAt, expiresAt));
     }
   }
 

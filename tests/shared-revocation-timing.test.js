@@ -72,3 +72,115 @@ test('repeated session and subject revocations extend retention without reducing
   assert.equal(reader.isRevoked({ sid: 'session' }), true);
   assert.equal(reader.isRevoked({ sub: 'user', iat: time / 1000 }), true);
 });
+
+test('session and subject markers expire in local, refreshed, and token-specific caches', async () => {
+  let time = 1_700_000_000_000;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const config = { store, now, retentionSeconds: 10, refreshMs: 1_000, clockSkewMs: 0 };
+  const writer = new SharedTokenRevocationStore(config);
+  const reader = new SharedTokenRevocationStore(config);
+  const targeted = new SharedTokenRevocationStore(config);
+  const payload = { sid: 'session', sub: 'user', iat: time / 1000 };
+  writer.revokeSession(payload.sid);
+  writer.revokeSubject(payload.sub, { issuedBefore: time });
+  await writer.flush();
+  await reader.refresh();
+  await targeted.refreshToken(payload);
+
+  time += 10_999;
+  for (const instance of [writer, reader, targeted]) {
+    assert.equal(instance.prune(new Date(time)), 0);
+    assert.equal(instance.isRevoked({ sid: payload.sid }), true);
+    assert.equal(instance.isRevoked({ sub: payload.sub, iat: payload.iat }), true);
+  }
+  time += 1;
+  for (const instance of [writer, reader, targeted]) {
+    assert.equal(instance.prune(new Date(time)), 2);
+    assert.equal(instance.isRevoked({ sid: payload.sid }), false);
+    assert.equal(instance.isRevoked({ sub: payload.sub, iat: payload.iat }), false);
+  }
+});
+
+test('pending session and subject revocations survive pruning and extend on retry', async () => {
+  let time = 1_700_000_000_000;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const originalInsert = store.insert.bind(store);
+  store.insert = async () => { throw new Error('offline'); };
+  const revocations = new SharedTokenRevocationStore({ store, now, retentionSeconds: 10, refreshMs: 1_000, clockSkewMs: 0 });
+  const payload = { sid: 'session', sub: 'user', iat: time / 1000 };
+  revocations.revokeSession(payload.sid);
+  revocations.revokeSubject(payload.sub, { issuedBefore: time });
+  await assert.rejects(revocations.flush(), /offline/);
+  time += 12_000;
+  assert.equal(revocations.prune(new Date(time)), 0);
+  assert.equal(revocations.isRevoked({ sid: payload.sid }), true);
+  assert.equal(revocations.isRevoked({ sub: payload.sub, iat: payload.iat }), true);
+
+  store.insert = originalInsert;
+  await revocations.flush();
+  time += 10_999;
+  assert.equal(revocations.prune(new Date(time)), 0);
+  time += 1;
+  assert.equal(revocations.prune(new Date(time)), 2);
+  assert.equal(revocations.isRevoked({ sid: payload.sid }), false);
+  assert.equal(revocations.isRevoked({ sub: payload.sub, iat: payload.iat }), false);
+});
+
+test('permanent shared markers stay cached and repeated subject cutoffs expire independently', async () => {
+  let time = 1_700_000_000_000;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const revocations = new SharedTokenRevocationStore({ store, now, retentionSeconds: 10, refreshMs: 1_000, clockSkewMs: 0 });
+  await store.insert('permanent-session', { type: 'session', id: 'permanent' }, { group: 'revocation' });
+  await store.insert('permanent-subject', { type: 'subject', id: 'permanent', cutoff: time / 1000 }, { group: 'revocation' });
+  await revocations.refresh();
+  const cutoff = time / 1000;
+  revocations.revokeSubject('user', { issuedBefore: time + 2_000 });
+  await revocations.flush();
+  time += 5_000;
+  revocations.revokeSubject('user', { issuedBefore: time });
+  await revocations.flush();
+  time += 8_000;
+  revocations.prune(new Date(time));
+  assert.equal(revocations.isRevoked({ sid: 'permanent' }), true);
+  assert.equal(revocations.isRevoked({ sub: 'permanent', iat: cutoff }), true);
+  assert.equal(revocations.isRevoked({ sub: 'user', iat: cutoff + 5 }), true);
+  time += 3_000;
+  revocations.prune(new Date(time));
+  assert.equal(revocations.isRevoked({ sub: 'user', iat: cutoff }), false);
+});
+
+test('superseded in-flight writes keep local markers until they finish', async () => {
+  let time = 1_700_000_000_000;
+  const now = () => time;
+  const store = new InMemoryRecordStore({ now });
+  const insert = store.insert.bind(store);
+  let started;
+  let release;
+  const writeStarted = new Promise((resolve) => { started = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  let block = true;
+  store.insert = async (...args) => {
+    if (block) {
+      block = false;
+      started();
+      await gate;
+    }
+    return insert(...args);
+  };
+  const revocations = new SharedTokenRevocationStore({ store, now, retentionSeconds: 10, refreshMs: 1_000, clockSkewMs: 0 });
+  revocations.revokeSession('session');
+  await writeStarted;
+  revocations.revokeSession('session');
+  await revocations.flush();
+  time += 12_000;
+  assert.equal(revocations.prune(new Date(time)), 0);
+  assert.equal(revocations.isRevoked({ sid: 'session' }), true);
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  time += 11_000;
+  assert.equal(revocations.prune(new Date(time)), 1);
+  assert.equal(revocations.isRevoked({ sid: 'session' }), false);
+});
