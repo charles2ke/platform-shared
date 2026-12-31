@@ -24,6 +24,16 @@ export class AccountStore {
     return notImplemented('updatePasswordHash');
   }
 
+  /** Returns false only for a confirmed mismatch; throws if the write outcome is uncertain. @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
+    return notImplemented('updatePasswordHashForEmail');
+  }
+
+  /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
+  async updateEmailVerified(id, expectedEmail, emailVerified) {
+    return notImplemented('updateEmailVerified');
+  }
+
   /** @param {string|any} id @returns {Promise<{id: string, email?: string, [key: string]: any}|undefined>} */
   async findById(id) {
     return notImplemented('findById');
@@ -78,6 +88,27 @@ export class InMemoryAccountStore extends AccountStore {
       return false;
     }
     account.passwordHash = passwordHash;
+    return true;
+  }
+
+  /** @param {string} id @param {string} expectedEmail @param {string} expectedHash @param {string} passwordHash @returns {Promise<boolean>} */
+  async updatePasswordHashForEmail(id, expectedEmail, expectedHash, passwordHash) {
+    const account = this.#accounts.get(id);
+    if (typeof expectedEmail !== 'string' || typeof expectedHash !== 'string'
+      || !account || account.email !== expectedEmail || account.passwordHash !== expectedHash) {
+      return false;
+    }
+    account.passwordHash = passwordHash;
+    return true;
+  }
+
+  /** @param {string} id @param {string} expectedEmail @param {boolean} emailVerified @returns {Promise<boolean>} */
+  async updateEmailVerified(id, expectedEmail, emailVerified) {
+    const account = this.#accounts.get(id);
+    if (!account || account.email !== expectedEmail) {
+      return false;
+    }
+    account.emailVerified = emailVerified;
     return true;
   }
 

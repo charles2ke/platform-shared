@@ -2,7 +2,9 @@ import { createError } from '../shared/errors.js';
 
 /**
  * @typedef {{id?: string, sessionId?: string, roles?: string[], effectiveRoles?: string[], permissions?: string[], claims?: Record<string, any>, [key: string]: any}} Principal
- * @typedef {{roles?: any, permissions?: any, requireAllRoles?: boolean, requireAllPermissions?: boolean}} AccessRequirements
+ * @typedef {{roles?: any, permissions?: any, requireAllRoles?: boolean, requireAllPermissions?: boolean, amr?: string|string[], acr?: string|string[], maxAuthAgeSeconds?: number}} AccessRequirements
+ *   `amr` lists authentication methods that must all have been used (for example `mfa`), `acr` lists acceptable
+ *   context classes, and `maxAuthAgeSeconds` bounds the time since the user last authenticated.
  * @typedef {{roles?: () => string[], rolesFor?: (roles?: any) => string[], permissionsFor: (roles?: any) => string[]}} RoleRegistry
  */
 
@@ -38,7 +40,11 @@ export function hasPermission(principal, permission) {
  * @param {Principal} principal
  * @param {AccessRequirements|any} [requirements]
  */
-export function meetsRequirements(principal, { roles = [], permissions = [], requireAllRoles = false, requireAllPermissions = true } = {}) {
+export function meetsRequirements(principal, requirements = {}) {
+  return meetsAccess(principal, requirements) && meetsStepUp(principal, requirements);
+}
+
+function meetsAccess(principal, { roles = [], permissions = [], requireAllRoles = false, requireAllPermissions = true } = {}) {
   const normalizedRoles = normalizeRequirements(roles);
   const normalizedPermissions = normalizeRequirements(permissions);
   if (normalizedRoles === undefined || normalizedPermissions === undefined) {
@@ -50,6 +56,28 @@ export function meetsRequirements(principal, { roles = [], permissions = [], req
       ? normalizedPermissions.every((permission) => hasPermission(principal, permission))
       : normalizedPermissions.some((permission) => hasPermission(principal, permission)));
   return roleCheck && permissionCheck;
+}
+
+/** Checks how, and how recently, the principal authenticated. Fails closed. */
+function meetsStepUp(principal, { amr, acr, maxAuthAgeSeconds }) {
+  const claims = principal?.claims ?? {};
+  if (amr !== undefined) {
+    const required = normalizeRequirements(amr);
+    if (required === undefined || !Array.isArray(claims.amr) || !required.every((method) => claims.amr.includes(method))) {
+      return false;
+    }
+  }
+  if (acr !== undefined && !normalizeRequirements(acr)?.includes(claims.acr)) {
+    return false;
+  }
+  if (maxAuthAgeSeconds !== undefined) {
+    if (!Number.isFinite(claims.auth_time) || !Number.isFinite(maxAuthAgeSeconds) || maxAuthAgeSeconds < 0) {
+      return false;
+    }
+    const age = Date.now() / 1000 - claims.auth_time;
+    return age >= 0 && age <= maxAuthAgeSeconds;
+  }
+  return true;
 }
 
 /**
@@ -112,7 +140,11 @@ export function createRoleRegistry(definitions = {}) {
   for (const [role, definition] of Object.entries(definitions)) {
     const permissions = Array.isArray(definition) ? definition : definition?.permissions ?? [];
     const inherits = Array.isArray(definition) ? [] : definition?.inherits ?? [];
-    if (normalizeRequirements(permissions) === undefined || normalizeRequirements(inherits) === undefined) {
+    const inheritedRoles = normalizeRequirements(inherits);
+    if (role.startsWith('org:')
+      || normalizeRequirements(permissions) === undefined
+      || inheritedRoles === undefined
+      || inheritedRoles.some((inheritedRole) => inheritedRole.startsWith('org:'))) {
       throw createError('AUTH_INVALID_ROLE_REGISTRY', `Role "${role}" must define permissions and inherits as string arrays`, { status: 500 });
     }
     normalized.set(role, { permissions, inherits });
@@ -201,19 +233,24 @@ export function resolvePrincipal(principal, roleRegistry) {
     throw createError('AUTH_INVALID_ROLE_REGISTRY', 'roleRegistry must implement permissionsFor()', { status: 500 });
   }
 
-  const roles = principal?.roles ?? [];
-  const rolePermissions = roleRegistry.permissionsFor(roles);
-  const effectiveRoles = typeof roleRegistry.rolesFor === 'function' ? roleRegistry.rolesFor(roles) : roles;
+  const rawRoles = principal?.roles ?? [];
+  const roles = typeof rawRoles === 'string' ? [rawRoles] : Array.isArray(rawRoles) ? rawRoles : [];
+  const organizationRoles = roles.filter((role) => typeof role === 'string' && role.startsWith('org:'));
+  const globalRoles = roles.filter((role) => typeof role !== 'string' || !role.startsWith('org:'));
+  const rolePermissions = roleRegistry.permissionsFor(globalRoles);
+  const effectiveRoles = typeof roleRegistry.rolesFor === 'function' ? roleRegistry.rolesFor(globalRoles) : globalRoles;
   return {
     ...principal,
-    effectiveRoles: [...new Set(effectiveRoles)],
+    effectiveRoles: [...new Set([...effectiveRoles, ...organizationRoles])],
     permissions: [...new Set([...(principal?.permissions ?? []), ...rolePermissions])]
   };
 }
 
 /**
  * Enforces requirements outside of route guards (jobs, queue consumers, RPC).
- * Throws a 403 PlatformError when the principal is not authorized.
+ * Throws a 403 PlatformError when the principal is not authorized, or a 401
+ * `AUTH_STEP_UP_REQUIRED` when only the authentication strength (`amr`, `acr`,
+ * `maxAuthAgeSeconds`) falls short, so clients know to ask for a second factor.
  */
 /**
  * @param {Principal} principal
@@ -221,8 +258,12 @@ export function resolvePrincipal(principal, roleRegistry) {
  * @returns {Principal}
  */
 export function authorize(principal, requirements = {}) {
-  if (!meetsRequirements(principal, requirements)) {
+  if (!meetsAccess(principal, requirements)) {
     throw createError('AUTH_FORBIDDEN', 'Principal does not have required access', { status: 403, details: requirements });
+  }
+  if (!meetsStepUp(principal, requirements)) {
+    const { amr, acr, maxAuthAgeSeconds } = requirements;
+    throw createError('AUTH_STEP_UP_REQUIRED', 'Stronger or more recent authentication is required', { status: 401, details: { amr, acr, maxAuthAgeSeconds } });
   }
 
   return principal;

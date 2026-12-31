@@ -32,12 +32,20 @@ npm run check   # build + test
 - ES modules only (`"type": "module"`), Node built-ins only.
 - Throw `PlatformError` with a stable `code` instead of bare `Error`.
 - Keep guards and revocation stores synchronous.
+- Keep new persistent state in a `RecordStore`, so it works with every backend; test the store
+  itself with `tests/helpers/record-store-contract.js`.
+- Hash secrets at rest, make single-use state atomic with `take()` or a versioned `replace()`, and
+  add negative tests (replay, expiry, wrong audience) to security features.
 - Constructor-inject stores, schedulers, and channel adapters; never reach for
   globals or module-level mutable state.
 - Two-space indentation, single quotes, semicolons.
 
 ## Releasing
 
-1. Update the version in `package.json` following semantic versioning.
+1. Update the version with `npm version <version> --no-git-tag-version`, and complete its
+   `CHANGELOG.md` entry with a date and, for breaking changes, migration steps.
 2. Confirm CI (tests, CodeQL) is green on `main`.
-3. Tag the release; GitHub Pages is published from `docs/` automatically.
+3. Push a `v<version>` tag. `.github/workflows/release.yml` checks it, attaches the package to a
+   GitHub release, and publishes to npm with provenance. Publishing needs an `npm` environment
+   with an `NPM_TOKEN` secret that may publish `@charles2ke/platform-shared`; without it only the
+   npm job fails. GitHub Pages is published from `docs/` automatically.

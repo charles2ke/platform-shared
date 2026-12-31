@@ -1,3 +1,4 @@
+import { AUDIT_OUTCOME, createAuditor } from '../shared/audit.js';
 import { createError } from '../shared/errors.js';
 import { noopLogger } from '../shared/logger.js';
 import { verifyToken } from './jwt.js';
@@ -30,17 +31,29 @@ export function getBearerToken(request) {
 }
 
 /**
- * @param {import('./jwt.js').SigningKeyOptions & {issuer?: string, audience?: string, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, revocationStore?: GuardTokenRevocationLike, roleRegistry?: any, clockToleranceSeconds?: number}} options
+ * @param {import('./jwt.js').SigningKeyOptions & {issuer?: string, audience?: string, logger?: {debug?: Function, info?: Function, warn?: Function, error?: Function}, revocationStore?: GuardTokenRevocationLike, roleRegistry?: any, clockToleranceSeconds?: number, audit?: import('../shared/audit.js').AuditSinkLike}} options
+ *   `audit` receives an `auth.guard` event for every rejected request.
  * @returns {(request: AuthRequest, requirements?: any) => import('./rbac.js').Principal}
  */
-export function createAuthGuard({ secret, keyring, issuer, audience, logger = noopLogger, revocationStore, roleRegistry, clockToleranceSeconds = 0 } = {}) {
+export function createAuthGuard({ secret, keyring, issuer, audience, logger = noopLogger, revocationStore, roleRegistry, clockToleranceSeconds = 0, audit } = {}) {
+  const auditor = createAuditor(audit, { logger });
+  const deny = (error, actor) => {
+    auditor.record({ action: 'auth.guard', outcome: AUDIT_OUTCOME.DENIED, actor, code: error?.code });
+    throw error;
+  };
+
   return function guard(request, requirements = {}) {
     const token = getBearerToken(request);
     if (!token) {
-      throw createError('AUTH_MISSING_TOKEN', 'Access token is required', { status: 401 });
+      deny(createError('AUTH_MISSING_TOKEN', 'Access token is required', { status: 401 }));
     }
 
-    const payload = verifyToken(token, { secret, keyring, issuer, audience, expectedUse: 'access', revocationStore, clockToleranceSeconds });
+    let payload;
+    try {
+      payload = verifyToken(token, { secret, keyring, issuer, audience, expectedUse: 'access', revocationStore, clockToleranceSeconds });
+    } catch (error) {
+      deny(error);
+    }
     const principal = resolvePrincipal({
       id: payload.sub,
       sessionId: payload.sid,
@@ -53,7 +66,7 @@ export function createAuthGuard({ secret, keyring, issuer, audience, logger = no
       return authorize(principal, requirements);
     } catch (error) {
       logger.warn('Authorization failed', { subject: principal.id, requirements });
-      throw error;
+      return deny(error, principal.id);
     }
   };
 }

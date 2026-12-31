@@ -1,6 +1,6 @@
 {
   "name": "@charles2ke/platform-shared",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shared, dependency-free platform foundations for auth, profiles, and notifications.",
   "keywords": [
     "auth",
@@ -10,6 +10,8 @@
     "mongodb",
     "notifications",
     "observability",
+    "oidc",
+    "passkeys",
     "platform",
     "profile",
     "rbac",
@@ -78,6 +80,7 @@
     }
   },
   "files": [
+    "CHANGELOG.md",
     "LICENSE",
     "README.md",
     "SECURITY.md",
